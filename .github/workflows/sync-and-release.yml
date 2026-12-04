@@ -80,12 +80,14 @@ jobs:
           mkdir -p build_src/app/src/main/assets/i18n
           cp /tmp/overlay/zh-hans.json build_src/app/src/main/assets/i18n/zh-hans.json
 
-          ZH_INFO=$(python3 -c '
+          ZH_INFO=$(python3 - << 'PY'
           import json
           d = json.load(open("/tmp/overlay/zh-hans.json", encoding="utf-8"))
           texts = d.get("texts") or d.get("strings") or {}
-          print(f"{d.get(\"app_version\", \"unknown\")} ({len(texts)} keys)")
-          ')
+          ver = d.get("app_version", "unknown")
+          print(f"{ver} ({len(texts)} keys)")
+          PY
+          )
           echo "zh_source=${ZH_SOURCE}" >> $GITHUB_OUTPUT
           echo "zh_info=${ZH_INFO}" >> $GITHUB_OUTPUT
 
