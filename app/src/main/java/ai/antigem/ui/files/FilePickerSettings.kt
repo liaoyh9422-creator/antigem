@@ -41,6 +41,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 
 /**
  * Settings → Files in other apps: AntiGem's home and the Ubuntu chroot's home in Android's file picker
@@ -51,10 +53,14 @@ fun FilePickerSettingsCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(AntiGemDocumentsProvider.isEnabled(context)) }
     var chrootShown by remember { mutableStateOf(AntiGemDocumentsProvider.isChrootShown(context)) }
+    var hiddenShown by remember { mutableStateOf(AntiGemDocumentsProvider.isHiddenShown(context)) }
     remember { runCatching { ChrootManager.init(context) } }
     val installs by ChrootManager.installs.collectAsState()
     val activePath by ChrootManager.activePath.collectAsState()
-    val chroot = remember(installs, activePath) { installs.firstOrNull { it.path == activePath } }
+    // the normal build can't run the chroot (nor its bridge, which serves these files): not shown there
+    val chroot = remember(installs, activePath) {
+        if (ai.antigem.BuildConfig.HAS_CHROOT) installs.firstOrNull { it.path == activePath } else null
+    }
     val homeDir = remember { LocalEnvironmentManager.getHomeDir(context) }
     val homeReady = remember { homeDir.isDirectory }
 
@@ -77,6 +83,10 @@ fun FilePickerSettingsCard(modifier: Modifier = Modifier) {
             SwitchLine(L.files.filePickerSettings.showAntigemInTheFilePicker, null, enabled) {
                 enabled = it
                 AntiGemDocumentsProvider.setEnabled(context, it)
+            }
+            SwitchLine(L.files.filePickerSettings.showHiddenFolders, L.files.filePickerSettings.sshClaudeBashrcAndOtherDot, hiddenShown && enabled, enabled = enabled) {
+                hiddenShown = it
+                AntiGemDocumentsProvider.setHiddenShown(context, it)
             }
         }
 
@@ -162,7 +172,7 @@ private fun PathText(path: String) {
 
 @Composable
 private fun SwitchLine(title: String, subtitle: String?, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).toggleRowSemantics(checked, onChange, enabled = enabled), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(
                 title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
@@ -173,6 +183,6 @@ private fun SwitchLine(title: String, subtitle: String?, checked: Boolean, enabl
             }
         }
         Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled, modifier = Modifier.mergedIntoRow())
     }
 }

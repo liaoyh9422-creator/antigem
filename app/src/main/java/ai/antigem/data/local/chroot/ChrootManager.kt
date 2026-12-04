@@ -1,5 +1,6 @@
 package ai.antigem.data.local.chroot
 
+import ai.antigem.data.local.waitForCompat
 import ai.antigem.data.preferences.AuthPreferences
 import android.content.Context
 import android.net.ConnectivityManager
@@ -151,6 +152,18 @@ object ChrootManager {
         val auth = AuthPreferences(context)
         auth.setEnvironmentType(ENV_TERMUX)
         auth.applyLocalRuntimeUrls(chroot = false)
+    }
+
+    /**
+     * The normal build has no Linux bridge, so the chroot can't run in it, and Settings doesn't offer it there. When
+     * the normal APK was installed over the chroot one, the phone goes back to AntiGem's own environment (once, at
+     * app start) instead of trying a chroot that can never start. The chroot and its files stay as they are, for when
+     * the chroot build is installed again.
+     */
+    fun leaveIfNotInThisBuild(context: Context) {
+        if (ai.antigem.BuildConfig.HAS_CHROOT || !AuthPreferences(context).isChrootModeSync()) return
+        Log.i(TAG, "this build has no Ubuntu chroot: the phone runs on AntiGem's environment again")
+        runBlocking { useTermux(context) }
     }
 
     fun setSelected(context: Context, path: String) {
@@ -311,7 +324,7 @@ object ChrootManager {
         } catch (e: IOException) {
             stdinError = e.message
         }
-        val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        val finished = process.waitForCompat(timeoutMs, TimeUnit.MILLISECONDS)
         if (!finished) {
             process.destroy()
             tOut.join(1000); tErr.join(1000)
@@ -328,7 +341,7 @@ object ChrootManager {
         try {
             val p = ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start()
             val text = withTimeoutOrNull(60_000L) { p.inputStream.bufferedReader().readText() }
-            p.waitFor(5, TimeUnit.SECONDS)
+            p.waitForCompat(5, TimeUnit.SECONDS)
             text?.trim()?.lines()?.lastOrNull()?.trim() == "0"
         } catch (_: Exception) {
             false

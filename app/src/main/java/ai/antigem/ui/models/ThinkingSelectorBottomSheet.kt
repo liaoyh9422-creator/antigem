@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -16,6 +18,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -40,6 +45,8 @@ fun ThinkingSelectorBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        // full height while TalkBack is on (half height as before otherwise)
+        sheetState = ai.antigem.ui.components.rememberSheetStateFullUnderTalkBack(),
         containerColor = MaterialTheme.colorScheme.background,
         tonalElevation = 0.dp,
         dragHandle = { BottomSheetDefaults.DragHandle() },
@@ -48,6 +55,8 @@ fun ThinkingSelectorBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // scrolls only when it doesn't fit (very large font sizes)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 32.dp)
         ) {
@@ -68,7 +77,8 @@ fun ThinkingSelectorBottomSheet(
                         text = L.models.thinkingSelectorBottom.thinkingReasoningLevel,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.semantics { heading() }
                     )
                     Text(
                         text = L.models.thinkingSelectorBottom.configureReasoningDepthAndTokenBudget,
@@ -93,6 +103,8 @@ fun ThinkingSelectorBottomSheet(
                         .fillMaxWidth()
                         .padding(vertical = 5.dp)
                         .clip(RoundedCornerShape(14.dp))
+                        // TalkBack: "Selected" / "Not selected"
+                        .semantics { selected = isSelected }
                         .clickable {
                             selectedLevel = level
                             if (level != ThinkingLevel.CUSTOM) {
@@ -142,7 +154,8 @@ fun ThinkingSelectorBottomSheet(
                             if (isSelected) {
                                 Icon(
                                     imageVector = Icons.Outlined.Check,
-                                    contentDescription = L.common.selected,
+                                    // the card already says "Selected"
+                                    contentDescription = null,
                                     tint = ClaudeTerracotta,
                                     modifier = Modifier.size(20.dp)
                                 )

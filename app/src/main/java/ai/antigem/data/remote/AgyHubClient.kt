@@ -190,7 +190,9 @@ class AgyHubClient {
         val durationSeconds: Int = 0,
         val description: String = "Voice note",
         val uri: String? = null,
-        val thumbnail: String? = null
+        val thumbnail: String? = null,
+        // the file's own name (set for files sent to a cloud chat; empty: not sent, as before)
+        val displayName: String = ""
     )
 
     suspend fun startCascade(
@@ -213,9 +215,10 @@ class AgyHubClient {
         deliveryStrategy: exa.language_server_pb.MessageDeliveryStrategy = exa.language_server_pb.MessageDeliveryStrategy.MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE,
         clientMessageId: String? = null,
         rawMedia: List<exa.language_server_pb.Media> = emptyList(),
-        cloud: Boolean = false
+        cloud: Boolean = false,
+        leadingItems: List<exa.language_server_pb.TextOrScopeItem> = emptyList()
     ): Result<Unit> =
-        chatService.sendUserPrompt(cascadeId, text, modelEnum, thinkingBudget, autoExecutionPolicy, media, hubUrl, deliveryStrategy, clientMessageId, rawMedia, cloud)
+        chatService.sendUserPrompt(cascadeId, text, modelEnum, thinkingBudget, autoExecutionPolicy, media, hubUrl, deliveryStrategy, clientMessageId, rawMedia, cloud, leadingItems)
 
     suspend fun deleteAgentMessage(cascadeId: String, messageId: String): Result<Unit> =
         chatService.deleteAgentMessage(cascadeId, messageId)
@@ -261,12 +264,6 @@ class AgyHubClient {
         hubUrl: String = AuthPreferences.currentHubUrl
     ): Result<Unit> =
         chatService.handleAskQuestionInteraction(cascadeId, stepIndex, trajectoryId, responses, hubUrl)
-
-    suspend fun resolveOutstandingSteps(
-        cascadeId: String,
-        hubUrl: String = AuthPreferences.currentHubUrl
-    ): Result<Unit> =
-        chatService.resolveOutstandingSteps(cascadeId, hubUrl)
 
     // ==================== MODELS & QUOTA ====================
 
@@ -322,6 +319,10 @@ class AgyHubClient {
         hubUrl: String = AuthPreferences.currentHubUrl
     ): Result<String> =
         projectService.saveMediaAsArtifact(mimeType, base64Data, description, thumbnailBase64, hubUrl)
+
+    /** A file on the hub's machine copied into the hub's temp media by the hub itself; returns its uri. */
+    suspend fun saveFileAsArtifact(path: String, mimeType: String, description: String): Result<String> =
+        projectService.saveFileAsArtifact(path, mimeType, description)
 
     suspend fun deleteMediaArtifact(
         uri: String,
@@ -419,13 +420,6 @@ class AgyHubClient {
         mcpService.toggleMcpServer(serverName, enabled, hubUrl)
 
     // ==================== AUDIO & TRANSCRIPTION ====================
-
-    suspend fun getTranscription(
-        audioBase64: String,
-        prompt: String = "",
-        hubUrl: String = AuthPreferences.currentHubUrl
-    ): Result<String> =
-        audioService.getTranscription(audioBase64, prompt, hubUrl)
 
     fun streamAudioTranscription(
         cascadeId: String = "",

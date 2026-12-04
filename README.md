@@ -43,11 +43,13 @@
 
 > [!NOTE]
 > ### 🇨🇳 简体中文开箱即用版 / Simplified Chinese Out-of-the-Box Edition
-> 本分支基于官方最新 `standalone` 分支（`v2.0.5-beta.5`），原生预置了官方社区简体中文语言包（`zh-hans.json`）。在系统语言为中文时开箱即全中文呈现，无需额外访问 GitHub 在线下载。
-> 
+> 本分支基于官方最新 `standalone` 分支构建，原生预置了官方社区简体中文语言包（`zh-hans.json`）。在系统语言为中文时开箱即全中文呈现，无需额外访问 GitHub 在线下载。
+>
+> - **一键更新与构建发布**：前往仓库 **Actions → Sync Upstream & Release** 点击 **Run workflow** 即可自动拉取上游最新代码与最新简体中文语言包、编译三端 Release APK 并发布到 Releases（支持零额外配置直接构建发布，也支持可选配置 `SYNC_PAT` Secret 自动将上游合并同步回本仓库分支）。
+>
 > **致谢 / Special Thanks:**
 > - 感谢官方原作者 **[@Santoshkurmi](https://github.com/Santoshkurmi)** 打造了卓越的 AntiGem 移动 AI 开发环境，并设计了优秀的多语言架构！
-> - 感谢社区贡献者 **[@Zmin2003](https://github.com/Zmin2003)** 提交了 7,262 条 100% 全覆盖的简体中文语言包！
+> - 感谢社区贡献者 **[@Zmin2003](https://github.com/Zmin2003)** 维护完整的官方社区简体中文语言包！
 
 ---
 

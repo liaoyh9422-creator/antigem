@@ -157,6 +157,11 @@ class OpenCodeChatBackend(
     private val worker = Dispatchers.Default.limitedParallelism(1)
     private val transcript = OpenCodeTranscript()
     private var attachedId: String? = null
+    /** Chats whose last full load stopped at its page limit: their older messages are not in the chat (the prompt list says so). */
+    private val olderNotLoaded: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Whether the chat [id] has older messages than the ones loaded (read by the prompt list when it opens). */
+    fun hasOlderHistory(id: String): Boolean = id in olderNotLoaded
     /** Sessions that exist on the server (a new chat exists only in the app until its first message). */
     private val created = HashSet<String>()
     private val running = HashSet<String>()
@@ -296,7 +301,7 @@ class OpenCodeChatBackend(
         backendScope.launch {
             if (_state.value != OpenCodeState.READY) refreshStatus()
             refreshSessions()
-            backendScope.launch(worker) { attachedId?.takeIf { it in created }?.let { reload(it) } }
+            backendScope.launch(worker) { attachedId?.takeIf { it in created }?.let { reload(it, latestOnly = true) } }
         }
     }
 
@@ -348,6 +353,8 @@ class OpenCodeChatBackend(
                             _toasts.tryEmit(if (ok) "OpenCode ${if (action == "install") "installed" else "is up to date"}" else "OpenCode $action failed")
                             refreshStatus()
                             if (ok) {
+                                // `opencode` works in an open terminal right away, not only after the next restart
+                                ai.antigem.data.local.LocalEnvironmentManager.ensureOpenCodeWrapper(application)
                                 refreshModels()
                                 refreshAgents()
                                 refreshSessions()
@@ -598,12 +605,22 @@ class OpenCodeChatBackend(
         }
     }
 
-    /** Loads the chat's messages, pending approvals and questions from OpenCode (on [worker]). */
-    private suspend fun reload(id: String) {
+    /**
+     * Loads the chat's messages, pending approvals and questions from OpenCode (on [worker]).
+     *
+     * [latestOnly] (a reply just ended, the app came back, the event stream reconnected): only what may have changed is
+     * read, the newest page of messages, and merged into what the chat already shows, instead of every message of the
+     * chat again. When that page doesn't reach back to a message already shown (more changed than one page), the rest
+     * is read as in a full load.
+     */
+    private suspend fun reload(id: String, latestOnly: Boolean = false) {
         val reloadStartedAt = System.nanoTime()
         val items = mutableListOf<JsonObject>()
         var res = client.get("/session/$id/message?limit=200&order=desc")
         var pages = 0
+        var merge = false
+        // stopped at the page limit with pages left: older messages were not read
+        var olderLeft = false
         while (true) {
             val body = res.getOrElse { e ->
                 if (attachedId == id) _conversationError.value = L.agent.openCodeChatBackend.couldNotLoadThisChatMessage(e.message)
@@ -612,7 +629,16 @@ class OpenCodeChatBackend(
             val page = body.a("data").orEmpty().mapNotNull { it.obj() }
             items.addAll(page)
             val next = body.o("cursor").str("next")
-            if (page.isEmpty() || next.isNullOrBlank() || ++pages >= 10) break
+            if (page.isEmpty() || next.isNullOrBlank()) break
+            if (++pages >= 10) {
+                olderLeft = true
+                break
+            }
+            // the newest page reaches back to what is shown: nothing older changed
+            if (latestOnly && pages == 1 && attachedId == id && transcript.reachesKnown(page)) {
+                merge = true
+                break
+            }
             res = client.get("/session/$id/message?limit=200&cursor=${java.net.URLEncoder.encode(next, "UTF-8")}")
         }
         val active = client.get("/session/active").getOrNull().obj().o("data")?.containsKey(id) == true
@@ -623,7 +649,10 @@ class OpenCodeChatBackend(
         // a turn started while this was loading (a message sent right after the last reply): the snapshot is older than
         // what is on screen, and the turn's end loads it again
         if (!active && transcript.isTurnActive && turnStartedAt > reloadStartedAt) return
-        transcript.loadHistory(items, active)
+        if (merge) transcript.mergeHistory(items, active) else {
+            transcript.loadHistory(items, active)
+            if (olderLeft) olderNotLoaded.add(id) else olderNotLoaded.remove(id)
+        }
         transcript.pendingPermissions.clear()
         transcript.pendingForms.clear()
         for (p in perms) permissionOf(p)?.let { transcript.addPermission(it) }
@@ -665,7 +694,7 @@ class OpenCodeChatBackend(
     /** Everything that may have been missed while the event stream was down. */
     private suspend fun resync() {
         refreshSessions()
-        attachedId?.takeIf { it in createdSnapshot() }?.let { reload(it) }
+        attachedId?.takeIf { it in createdSnapshot() }?.let { reload(it, latestOnly = true) }
     }
 
     override fun sendMessage(content: String) {
@@ -759,7 +788,8 @@ class OpenCodeChatBackend(
     }
 
     private fun attachmentPart(a: ChatAttachment, files: MutableList<JsonObject>, notes: MutableList<String>) {
-        val b64 = a.base64
+        // its own data, or (a picture shown from a saved file) the file's
+        val b64 = ai.antigem.data.media.InlineMediaStore.base64Of(a)
         // a file by path is already listed in the message's text; only an image's shrunk copy is sent itself
         if (a.reference && b64.isNullOrBlank()) return
         val mime = a.mimeType ?: if (a.isImage) "image/png" else "application/octet-stream"
@@ -896,11 +926,23 @@ class OpenCodeChatBackend(
         }
     }
 
-    /** Messages of a chat that is not open (export / share from the sidebar). */
+    /**
+     * Messages of a chat that is not open (export / share from the sidebar). Paged like [reload]: OpenCode rejects a
+     * `limit` above 200. Throws when OpenCode can not be reached or refuses, so callers show the real error.
+     */
     suspend fun loadMessages(id: String): List<ChatMessage> {
-        val res = client.get("/session/$id/message?limit=500&order=desc").getOrNull() ?: return emptyList()
+        val items = mutableListOf<JsonObject>()
+        var body = client.get("/session/$id/message?limit=200&order=desc").getOrThrow().obj()
+        var pages = 0
+        while (true) {
+            val page = body.a("data").orEmpty().mapNotNull { it.obj() }
+            items.addAll(page)
+            val next = body.o("cursor").str("next")
+            if (page.isEmpty() || next.isNullOrBlank() || ++pages >= 10) break
+            body = client.get("/session/$id/message?limit=200&cursor=${java.net.URLEncoder.encode(next, "UTF-8")}").getOrThrow().obj()
+        }
         val t = OpenCodeTranscript(id)
-        t.loadHistory(res.obj().a("data").orEmpty().mapNotNull { it.obj() }, active = false)
+        t.loadHistory(items, active = false)
         return t.toChatMessages(id)
     }
 
@@ -1190,7 +1232,7 @@ class OpenCodeChatBackend(
                 val id = sid
                 backendScope.launch(worker) {
                     delay(400)
-                    if (attachedId == id && !transcript.isTurnActive) reload(id)
+                    if (attachedId == id && !transcript.isTurnActive) reload(id, latestOnly = true)
                     scheduleRefresh()
                 }
                 return

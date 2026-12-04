@@ -179,6 +179,16 @@ object JarvisController {
         ).also { it.start() }
     }
 
+    /** Backend of the Jarvis chat (DeepSeek Harness). The user's dsh defaults stay; dsh's questions are answered "cancelled". */
+    val jarvisDsh: ai.antigem.data.agent.dsh.DshChatBackend by lazy {
+        ai.antigem.data.agent.dsh.DshChatBackend(
+            app, scope, ChatSessionStore(), vm.dshPrefs, ai.antigem.data.agent.dsh.DshBridgeClient(),
+            rememberChoices = false,
+            // Jarvis asks through jarvis_ask: dsh's own question would wait in a chat nobody looks at
+            skipQuestions = true
+        ).also { it.start() }
+    }
+
     /** Jarvis cannot work as set up (no agent picked, the agent is off, the model is gone): said and shown as is. */
     class JarvisSetupException(message: String) : Exception(message)
 
@@ -309,6 +319,14 @@ object JarvisController {
     fun hasMic(): Boolean =
         ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    /** The lock screen is up (locked, or the swipe screen): nobody unlocked the phone. */
+    fun phoneLocked(): Boolean =
+        runCatching { app.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked }.getOrDefault(true)
+
+    /** Screen on and unlocked: someone is at the phone. Voice approvals need it (other audio can't answer for the user). */
+    fun userPresent(): Boolean =
+        !phoneLocked() && runCatching { app.getSystemService(android.os.PowerManager::class.java).isInteractive }.getOrDefault(false)
+
     fun clearNotice() { _notice.value = null }
 
     /** Shows [text] on the Jarvis notice chip. */
@@ -429,6 +447,8 @@ object JarvisController {
             jarvisOpenCode.isCurrentChatActivelyRunning.value
         } else if (JarvisPreferences.currentChatAgent.value == AgentKind.CODEX.name) {
             jarvisCodex.isCurrentChatActivelyRunning.value
+        } else if (JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name) {
+            jarvisDsh.isCurrentChatActivelyRunning.value
         } else {
             System.currentTimeMillis() < agyBusyUntil ||
                 vm.agyBackend.conversations.value.any { it.id == id && it.isRunning }
@@ -466,6 +486,7 @@ object JarvisController {
             AgentKind.CLAUDE.name -> jarvisClaude.messages.value
             AgentKind.OPENCODE.name -> jarvisOpenCode.messages.value
             AgentKind.CODEX.name -> jarvisCodex.messages.value
+            AgentKind.DSH.name -> jarvisDsh.messages.value
             else -> return null
         }
         val call = msgs.lastOrNull { it.role == MessageRole.ASSISTANT }
@@ -506,6 +527,8 @@ object JarvisController {
             jarvisOpenCode.messages.value.lastOrNull { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }?.content
         } else if (JarvisPreferences.currentChatAgent.value == AgentKind.CODEX.name) {
             jarvisCodex.messages.value.lastOrNull { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }?.content
+        } else if (JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name) {
+            jarvisDsh.messages.value.lastOrNull { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }?.content
         } else {
             runCatching { readChat(id).lastOrNull { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }?.content }.getOrNull()
         }
@@ -559,6 +582,8 @@ object JarvisController {
         AgentKind.AGY -> "Antigravity"
         AgentKind.OPENCODE -> "OpenCode"
         AgentKind.CODEX -> "Codex"
+        AgentKind.LOCAL -> "On-device"
+        AgentKind.DSH -> "DeepSeek Harness"
         null -> L.jarvis.controller.theAgent
     }
 
@@ -1377,6 +1402,7 @@ object JarvisController {
             AgentKind.CLAUDE.name -> jarvisClaude.messages.value
             AgentKind.OPENCODE.name -> jarvisOpenCode.messages.value
             AgentKind.CODEX.name -> jarvisCodex.messages.value
+            AgentKind.DSH.name -> jarvisDsh.messages.value
             else -> runCatching { readChat(id) }.getOrNull() ?: return null
         }
         return msgs.lastOrNull { it.role == MessageRole.ASSISTANT }?.toolCalls?.lastOrNull { it.status == "RUNNING" }
@@ -1567,6 +1593,9 @@ object JarvisController {
                 AgentKind.AGY -> sendAgy(prompt)
                 AgentKind.OPENCODE -> sendOpenCode(prompt)
                 AgentKind.CODEX -> sendCodex(prompt)
+                AgentKind.DSH -> sendDsh(prompt)
+                // (not offered as Jarvis' agent)
+                AgentKind.LOCAL -> sendAgy(prompt)
             }
         } catch (e: Exception) {
             // the saved Jarvis chat was deleted: start a new one and send this message there (once)
@@ -1692,6 +1721,40 @@ object JarvisController {
         b.sendMessage(prompt)
     }
 
+    private suspend fun sendDsh(prompt: String) {
+        val b = jarvisDsh
+        if (b.state.value.isBlocking || b.state.value == ai.antigem.data.agent.dsh.DshState.CHECKING) b.refreshStatus()
+        if (b.state.value.isBlocking) throw JarvisSetupException(L.jarvis.controller.dshIsNotAvailableStateCheck(b.state.value.label))
+        val wanted = JarvisPreferences.modelId.value
+        if (wanted.isNotBlank()) {
+            // the model list comes from the running dsh (it starts for this)
+            if (b.models.value.isEmpty()) { b.refreshModels(); var w = 0; while (b.models.value.isEmpty() && w < 80) { delay(250); w++ } }
+            if (b.availableModels.value.isNotEmpty() && b.availableModels.value.none { it.id == wanted }) {
+                throw JarvisSetupException(L.jarvis.controller.theModelImSetToModelDsh(b.modelLabel(wanted)))
+            }
+        }
+        var id = JarvisPreferences.currentChatId.value
+        // a Jarvis chat deleted meanwhile is replaced by a fresh one
+        val gone = id.isNotBlank() && JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name &&
+            b.client.sessions().getOrNull()?.none { it.id == id } == true
+        if (id.isBlank() || JarvisPreferences.currentChatAgent.value != AgentKind.DSH.name || gone) {
+            // created in dsh right away (folder and model set), so Jarvis knows its id
+            id = b.createChatNow(defaultWorkspace().removePrefix("file://"), wanted.ifBlank { null })
+            JarvisPreferences.currentChatId.set(id)
+            JarvisPreferences.currentChatAgent.set(AgentKind.DSH.name)
+            JarvisPreferences.addChatId(id)
+            scope.launch {
+                delay(6000)
+                b.renameConversation(id, "Jarvis · " + java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault()).format(java.util.Date()))
+                runCatching { vm.dshBackend.refreshSessions() }
+            }
+        } else if (b.currentConversation.value?.id != id) {
+            b.selectConversation(id)
+            delay(700)
+        }
+        b.sendMessage(prompt)
+    }
+
     private suspend fun sendAgy(prompt: String) {
         var id = JarvisPreferences.currentChatId.value
         val model = JarvisPreferences.modelId.value.ifBlank { vm.agyBackend.selectedModelId.value }
@@ -1762,6 +1825,13 @@ object JarvisController {
             "AGY has no separate effort: each thinking level is its own model. Pick that model with model / jarvis_set_model (see jarvis_list_models)."))
         AgentKind.OPENCODE -> Result.failure(IllegalArgumentException(
             "OpenCode chats have no effort setting in the app. Pick the model with model / jarvis_set_model."))
+        AgentKind.LOCAL -> Result.failure(IllegalArgumentException("On-device chats have no effort setting."))
+        AgentKind.DSH -> {
+            val b = vm.dshBackend
+            val levels = b.effortsOf(modelId ?: b.selectedModelId.value)
+            if (levels.isEmpty()) Result.failure(IllegalArgumentException("This DeepSeek Harness model has no reasoning effort (or its models are not loaded yet)."))
+            else Result.success(levels)
+        }
     }
 
     /**
@@ -1798,7 +1868,21 @@ object JarvisController {
                 if (chosen !in levels) return "This chat's model supports these efforts: ${levels.joinToString()} (or default)."
                 b.selectEffort(chosen)
             }
-            AgentKind.AGY, AgentKind.OPENCODE -> return effortLevelsFor(kind, null).exceptionOrNull()?.message
+            AgentKind.DSH -> {
+                val task = JarvisTasks.dshBackendOf(id)
+                val b = when {
+                    id == JarvisPreferences.currentChatId.value && JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name -> jarvisDsh
+                    vm.currentConversation.value?.id == id -> vm.dshBackend
+                    task != null -> task
+                    else -> JarvisDriver.dshOf(id) ?: return "That DeepSeek Harness chat is not open: show it first with jarvis_open_chat, then set its effort."
+                }
+                val levels = b.effortsOf(b.selectedModelId.value)
+                if (levels.isEmpty()) return "This DeepSeek Harness model has no reasoning effort (or its models are not loaded yet)."
+                val chosen = level ?: b.defaultEffortOf(b.selectedModelId.value) ?: ""
+                if (chosen.isNotEmpty() && chosen !in levels) return "This chat's model supports these efforts: ${levels.joinToString()} (or default)."
+                b.selectEffort(chosen)
+            }
+            AgentKind.AGY, AgentKind.OPENCODE, AgentKind.LOCAL -> return effortLevelsFor(kind, null).exceptionOrNull()?.message
         }
         return null
     }
@@ -1831,6 +1915,13 @@ object JarvisController {
                 JarvisTasks.codexBackendOf(id) != null -> JarvisTasks.codexBackendOf(id)!!.selectModel(modelId)
                 else -> vm.codexBackend.switchModelOf(id, modelId).getOrThrow()
             }
+            AgentKind.LOCAL -> if (vm.currentConversation.value?.id == id) vm.localBackend.selectModel(modelId) else Unit
+            AgentKind.DSH -> when {
+                id == JarvisPreferences.currentChatId.value && JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name -> jarvisDsh.selectModel(modelId)
+                vm.currentConversation.value?.id == id -> vm.dshBackend.selectModel(modelId)
+                JarvisTasks.dshBackendOf(id) != null -> JarvisTasks.dshBackendOf(id)!!.selectModel(modelId)
+                else -> vm.dshBackend.switchModelOf(id, modelId).getOrThrow()
+            }
         }
     }
 
@@ -1853,6 +1944,8 @@ object JarvisController {
             AgentKind.AGY -> hub.cancelCascadeInvocation(id).fold({ "Stopped." }, { "Could not stop: ${it.message}" })
             AgentKind.OPENCODE -> vm.openCodeBackend.interrupt(id).fold({ "Stopped." }, { "Could not stop: ${it.message}" })
             AgentKind.CODEX -> vm.codexBackend.interrupt(id).fold({ "Stopped." }, { "Could not stop: ${it.message}" })
+            AgentKind.LOCAL -> { if (vm.currentConversation.value?.id == id) vm.localBackend.stopStreaming(); "Stopped." }
+            AgentKind.DSH -> vm.dshBackend.interrupt(id).fold({ "Stopped." }, { "Could not stop: ${it.message}" })
         }
     }
 
@@ -1869,6 +1962,8 @@ object JarvisController {
                 AgentKind.CLAUDE -> vm.claudeBackend.loadMessages(id)
                 AgentKind.OPENCODE -> vm.openCodeBackend.loadMessages(id)
                 AgentKind.CODEX -> vm.codexBackend.loadMessages(id)
+                AgentKind.LOCAL -> vm.localBackend.loadMessages(id)
+                AgentKind.DSH -> vm.dshBackend.loadMessages(id)
                 AgentKind.AGY -> {
                     val steps = hub.getCascadeTrajectorySteps(id).getOrNull().orEmpty()
                     ai.antigem.domain.chat.TrajectoryEngine().ingestStepsDirect(steps, id)
@@ -1877,7 +1972,7 @@ object JarvisController {
         }.getOrDefault(emptyList())
         knownAgentOf(id)?.let { return load(it) }
         // in no list yet (just created, list not refreshed): try every agent instead of guessing one
-        for (a in listOf(AgentKind.CLAUDE, AgentKind.OPENCODE, AgentKind.CODEX, AgentKind.AGY)) load(a).takeIf { it.isNotEmpty() }?.let { return it }
+        for (a in listOf(AgentKind.CLAUDE, AgentKind.OPENCODE, AgentKind.CODEX, AgentKind.DSH, AgentKind.AGY)) load(a).takeIf { it.isNotEmpty() }?.let { return it }
         return emptyList()
     }
 
@@ -1887,9 +1982,11 @@ object JarvisController {
             JarvisTasks.backendOf(id)?.messages?.value,
             JarvisTasks.openCodeBackendOf(id)?.messages?.value,
             JarvisTasks.codexBackendOf(id)?.messages?.value,
+            JarvisTasks.dshBackendOf(id)?.messages?.value,
             JarvisDriver.claudeOf(id)?.messages?.value,
             JarvisDriver.openCodeOf(id)?.messages?.value,
-            JarvisDriver.codexOf(id)?.messages?.value
+            JarvisDriver.codexOf(id)?.messages?.value,
+            JarvisDriver.dshOf(id)?.messages?.value
         ).firstOrNull { !it.isNullOrEmpty() }
 
     /** The agent chat [id] runs on, when the app knows it for sure. */
@@ -2087,23 +2184,46 @@ object JarvisController {
         fun withSource(source: String, chatId: String = this.chatId) = Perm(key, source, chatId, tool, summary, risk, approve, reject)
     }
 
-    private val readTools = setOf("Read", "Glob", "Grep", "LS", "NotebookRead", "WebSearch", "WebFetch", "TodoWrite", "ToolSearch")
+    // WebFetch is not here: fetching a URL can send data out (in its query), so it is a normal action
+    private val readTools = setOf("Read", "Glob", "Grep", "LS", "NotebookRead", "WebSearch", "TodoWrite", "ToolSearch")
     private val riskyBash = Regex(
         "\\brm\\s|\\bsudo\\b|git\\s+push|git\\s+reset\\s+--hard|git\\s+clean|\\bmkfs|\\bdd\\s+if=|chmod\\s+-R|chown\\s|(curl|wget)[^|]*\\|\\s*(sh|bash)|:\\(\\)\\s*\\{|\\bpkill\\b|kill\\s+-9|drop\\s+table|npm\\s+publish|--force|\\bformat\\b|>\\s*/(dev|etc|usr)"
     )
-    private val readBash = Regex("^\\s*(ls|cat|pwd|echo|head|tail|wc|grep|rg|find|which|date|whoami|df|du|ps|stat|file|tree|git\\s+(status|log|diff|branch|show|remote))\\b")
-    private val unsafeInRead = Regex("[>;&]|\\b(rm|mv|cp|sh|bash|xargs|sudo|tee|dd)\\b|-delete|-exec")
+    // read-only means one plain command that only looks: the whole line must match
+    private val readBash = Regex(
+        "^\\s*(?:(?:ls|cat|pwd|echo|head|tail|wc|grep|rg|find|which|date|whoami|df|du|ps|stat|file|tree)(?:\\s.*)?" +
+            "|git\\s+(?:status|log|diff|show)(?:\\s.*)?|git\\s+(?:branch|remote)(?:\\s+(?:-v|-vv|-a|-r|--list))*)\\s*$"
+    )
+    /** Pipes, chains, redirects, command substitution, subshells, escapes, more than one line: never read-only. */
+    private val notSimple = Regex("[|;&<>`$(){}\\\\\\n]")
+    /** Tools that write, run code or reach the network, anywhere in the line. */
+    private val unsafeInRead = Regex(
+        "\\b(rm|mv|cp|sh|bash|zsh|xargs|sudo|tee|dd|curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|" +
+            "python3?|node|perl|ruby|php|lua|awk|sed)\\b|-delete|-exec|-ok\\b|-fprint|-fls|--output"
+    )
 
     fun bashRisk(cmd: String?): Risk {
         val c = cmd.orEmpty()
         if (riskyBash.containsMatchIn(c)) return Risk.RISKY
-        if (readBash.containsMatchIn(c) && !unsafeInRead.containsMatchIn(c)) return Risk.READ
+        if (readBash.matches(c) && !notSimple.containsMatchIn(c) && !unsafeInRead.containsMatchIn(c)) return Risk.READ
         return Risk.NORMAL
     }
 
     /** Jarvis' own tools (any agent's naming) never need the user. */
-    private fun isJarvisTool(name: String) =
-        name.startsWith("mcp__jarvis_mcp") || name.startsWith("mcp_jarvis_mcp") || name.startsWith("jarvis_")
+    private fun isJarvisTool(name: String): Boolean {
+        // by what the tool is (one of jarvis_mcp's own tools, under any agent's naming), not by a name prefix: a server
+        // called "jarvis…" or a plugin tool named "jarvis_x" must not be auto-approved
+        val bare = JARVIS_PREFIXES.firstOrNull { name.startsWith(it) }?.let { name.removePrefix(it) } ?: name
+        return bare in jarvisToolNames
+    }
+
+    private val JARVIS_PREFIXES = listOf("mcp__jarvis_mcp__", "mcp_jarvis_mcp_", "jarvis_mcp__", "jarvis_mcp_", "jarvis_mcp/", "jarvis_mcp.")
+
+    /** jarvis_mcp's tool names, from its own tool list. */
+    private val jarvisToolNames: Set<String> by lazy {
+        val tools = JarvisMcp.tools()
+        (0 until tools.length()).mapNotNull { tools.optJSONObject(it)?.optString("name")?.takeIf { n -> n.isNotBlank() } }.toSet()
+    }
 
     private fun jstr(o: kotlinx.serialization.json.JsonObject, k: String) = (o[k] as? JsonPrimitive)?.contentOrNull
 
@@ -2157,6 +2277,23 @@ object JarvisController {
             )
         }
 
+    private fun dshPerms(b: ai.antigem.data.agent.dsh.DshChatBackend, source: String): List<Perm> =
+        b.pendingApprovals.value.map { p ->
+            val tool = p.callId?.let { c -> b.messages.value.asReversed().firstNotNullOfOrNull { m -> m.toolCalls.firstOrNull { it.id == ai.antigem.data.agent.dsh.DshTranscript.safeId(c) } } }
+            val name = p.toolName.ifBlank { tool?.name.orEmpty() }
+            Perm(
+                key = "ds:${p.key}", source = source, chatId = p.sessionId.orEmpty(), tool = name,
+                summary = when {
+                    p.isPlanReview -> "approve its plan"
+                    name == "bash" -> "run the command: ${tool?.command.orEmpty().take(140)}"
+                    else -> "use ${name.ifBlank { "a tool" }} ${tool?.command.orEmpty().take(80)}".trim()
+                },
+                risk = if (name == "bash") bashRisk(tool?.command) else Risk.NORMAL,
+                approve = { b.approve(p.key) },
+                reject = { why -> b.deny(p.key, why) }
+            )
+        }
+
     private fun claudePerms(b: ClaudeChatBackend, source: String, chatId: String = b.currentConversation.value?.id.orEmpty()): List<Perm> =
         b.pendingPermissions.value.map { p ->
             val cmd = jstr(p.input, "command")
@@ -2189,7 +2326,8 @@ object JarvisController {
     private fun agyRisk(t: ToolCall): Risk = when (t.toolType) {
         ToolType.VIEW_FILE, ToolType.LIST_DIR, ToolType.GREP_SEARCH, ToolType.FIND, ToolType.SEARCH_WEB, ToolType.READ_URL -> Risk.READ
         ToolType.BASH -> bashRisk(t.command)
-        ToolType.MCP -> if (t.name.contains("jarvis", true)) Risk.READ else Risk.NORMAL
+        // Jarvis' own tools only (the same names as for the other agents), not any tool with "jarvis" in its name
+        ToolType.MCP -> if (isJarvisTool(t.name)) Risk.READ else Risk.NORMAL
         else -> Risk.NORMAL
     }
 
@@ -2232,11 +2370,13 @@ object JarvisController {
         JarvisTasks.claudeTaskBackends().forEach { (t, b) -> if (t.active) add(claudePerms(b, "task", t.id)) }
         JarvisTasks.openCodeTaskBackends().forEach { (t, b) -> if (t.active && vm.currentConversation.value?.id != t.id) add(openCodePerms(b, "task")) }
         JarvisTasks.codexTaskBackends().forEach { (t, b) -> if (t.active && vm.currentConversation.value?.id != t.id) add(codexPerms(b, "task")) }
+        JarvisTasks.dshTaskBackends().forEach { (t, b) -> if (t.active && vm.currentConversation.value?.id != t.id) add(dshPerms(b, "task")) }
         JarvisTasks.activeTasks().filter { it.agent == AgentKind.AGY && vm.currentConversation.value?.id != it.id }.forEach { add(agyOffscreenPerms(it.id, "task")) }
         val jarvisId = JarvisPreferences.currentChatId.value
         when {
             JarvisPreferences.currentChatAgent.value == AgentKind.OPENCODE.name && jarvisId.isNotBlank() -> add(openCodePerms(jarvisOpenCode, "jarvis"))
             JarvisPreferences.currentChatAgent.value == AgentKind.CODEX.name && jarvisId.isNotBlank() -> add(codexPerms(jarvisCodex, "jarvis"))
+            JarvisPreferences.currentChatAgent.value == AgentKind.DSH.name && jarvisId.isNotBlank() -> add(dshPerms(jarvisDsh, "jarvis"))
             JarvisPreferences.currentChatAgent.value == AgentKind.CLAUDE.name || jarvisId.isBlank() -> add(claudePerms(jarvisClaude, "jarvis"))
             else -> add(agyOffscreenPerms(jarvisId, "jarvis"))
         }
@@ -2248,12 +2388,14 @@ object JarvisController {
             JarvisDriver.claudeOf(id)?.let { add(claudePerms(it, "manager", id)) }
             JarvisDriver.openCodeOf(id)?.let { add(openCodePerms(it, "manager")) }
             JarvisDriver.codexOf(id)?.let { add(codexPerms(it, "manager")) }
+            JarvisDriver.dshOf(id)?.let { add(dshPerms(it, "manager")) }
             if (JarvisDriver.agentOf(id) == AgentKind.AGY) add(agyOffscreenPerms(id, "manager"))
         }
         val screenList = when (onScreen?.agent) {
             AgentKind.CLAUDE -> claudePerms(vm.claudeBackend, "screen")
             AgentKind.OPENCODE -> openCodePerms(vm.openCodeBackend, "screen")
             AgentKind.CODEX -> codexPerms(vm.codexBackend, "screen")
+            AgentKind.DSH -> dshPerms(vm.dshBackend, "screen")
             else -> agyPerms()
         }
         // the chat on screen counts as a task's (or a Jarvis text chat's) when it is one
@@ -2265,12 +2407,16 @@ object JarvisController {
         return out.values.toList()
     }
 
+    /** Requests Jarvis would ask about by voice, waiting until someone unlocks the phone ([waitForUnlock]). */
+    private val waitingUnlock: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
+
     private fun collectPermissions() {
         val live = allPending()
         val liveKeys = live.map { it.key }.toSet()
         handledPermissions.retainAll(liveKeys)
+        if (waitingUnlock.isNotEmpty()) { if (userPresent()) waitingUnlock.clear() else waitingUnlock.retainAll(liveKeys) }
         for (p in live) {
-            if (p.key in handledPermissions) continue
+            if (p.key in handledPermissions || p.key in waitingUnlock) continue
             // the chat on screen is only handled when hands-free is on; chats Jarvis runs always are
             if (p.source == "screen" && !JarvisPreferences.handsFree.value) continue
             handledPermissions += p.key
@@ -2293,33 +2439,47 @@ object JarvisController {
                     continue
                 }
                 val policy = JarvisPreferences.permissionPolicy.value
-                val auto = isJarvisTool(p.tool) ||
+                // Jarvis' own chat gets nothing approved on its own while the phone is locked: someone else may be talking to it
+                val lockedJarvis = (p.source == "jarvis" || p.source == "ops") && phoneLocked()
+                val auto = isJarvisTool(p.tool) || (!lockedJarvis && (
                     policy == "auto_all" ||
-                    (policy == "auto_except_risky" && p.risk != Risk.RISKY) ||
-                    (policy == "auto_readonly" && p.risk == Risk.READ)
+                        (policy == "auto_except_risky" && p.risk != Risk.RISKY) ||
+                        (policy == "auto_readonly" && p.risk == Risk.READ)))
                 if (auto) { p.approve(); continue }
                 val task = if (p.source == "task") JarvisTasks.find(p.chatId) else null
                 val owner = task?.let { JarvisManagers.ownerOrVoice(it.owner) }
-                // the manager decides: a Jarvis text chat always, the voice chat when "Jarvis decides" is on
+                // the manager decides: a Jarvis text chat always, the voice chat when "Jarvis decides" is on. A risky
+                // request of the voice chat's task is never left to the model (it can't approve it): the user is asked below.
                 if (task != null && owner != null && (owner != JarvisManagers.VOICE ||
-                        (JarvisPreferences.taskApprovals.value == "jarvis" && JarvisPreferences.eventRouting.value == "model"))) {
+                        (JarvisPreferences.taskApprovals.value == "jarvis" && JarvisPreferences.eventRouting.value == "model" && p.risk != Risk.RISKY))) {
                     JarvisEvents.post(owner, JarvisEvents.Event(
                         kind = "task_approval", taskId = task.id, title = task.title, agent = task.agent.name.lowercase(),
                         team = task.team, goal = task.goal, body = p.summary, key = p.key, risk = p.risk.name.lowercase()
                     ))
+                    // a Jarvis text chat can't approve a risky request either: the user approves it in the task's chat
+                    if (p.risk == Risk.RISKY) showNotice(L.jarvis.controller.titleIsWaitingForYourApproval(task.title.take(40), p.summary.take(90)), "chat:${task.id}")
                     continue
                 }
+                // voice approvals only from someone at the phone: screen on and unlocked
+                if (!userPresent()) { waitForUnlock(p); continue }
                 val who = if (p.source == "task") JarvisTasks.find(p.chatId)?.title?.let { L.jarvis.controller.theTaskValue(it) } ?: L.jarvis.controller.it else L.jarvis.controller.it
-                val prefix = if (p.risk == Risk.RISKY) L.jarvis.controller.carefulThisLooksRisky else ""
-                val answer = ask(L.jarvis.controller.prefixWhoWantsToSummaryApprove(prefix, who, p.summary))
-                when (parseYesNo(answer)) {
-                    Decision.YES_ALL -> {
+                val risky = p.risk == Risk.RISKY
+                val prefix = if (risky) L.jarvis.controller.carefulThisLooksRisky else ""
+                val question = L.jarvis.controller.prefixWhoWantsToSummaryApprove(prefix, who, p.summary) +
+                    (if (risky) L.jarvis.controller.toApproveItSayYesRunIt else "")
+                // music and videos pause while the user answers, so they can't answer for them
+                JarvisVoice.holdMedia(true)
+                val answer = try { ask(question) } finally { JarvisVoice.holdMedia(false) }
+                // the screen went off or locked meanwhile: the answer may not be the user's
+                if (answer != null && !userPresent()) { waitForUnlock(p); continue }
+                when (JarvisYesNo.parse(answer, risky)) {
+                    JarvisYesNo.Decision.YES_ALL -> {
                         p.approve()
                         allPending().filter { it.key != p.key && it.risk != Risk.RISKY }.forEach { it.approve() }
                     }
-                    Decision.YES -> p.approve()
-                    Decision.NO -> { p.reject("The user said no by voice."); speakOut(L.jarvis.controller.rejected) }
-                    Decision.UNCLEAR -> {
+                    JarvisYesNo.Decision.YES -> p.approve()
+                    JarvisYesNo.Decision.NO -> { p.reject("The user said no by voice."); speakOut(L.jarvis.controller.rejected) }
+                    JarvisYesNo.Decision.UNCLEAR -> {
                         if (answer != null) { p.reject("The user's answer was unclear, so nothing was approved."); speakOut(L.jarvis.controller.iDidntGetThatSoI) }
                         else { handledPermissions.remove(p.key) /* ask again on the next look */; delay(20_000) }
                     }
@@ -2330,22 +2490,27 @@ object JarvisController {
         }
     }
 
-    enum class Decision { YES, YES_ALL, NO, UNCLEAR }
-
-    private fun parseYesNo(text: String?): Decision {
-        val t = text?.lowercase()?.trim().orEmpty()
-        if (t.isEmpty()) return Decision.UNCLEAR
-        val no = Regex("\\b(no|nope|reject|deny|don'?t|do not|stop|cancel|negative|decline)\\b")
-        val yes = Regex("\\b(yes|yeah|yep|yup|approve|allow|go ahead|do it|ok|okay|sure|accept|proceed|confirm|affirmative)\\b")
-        return when {
-            no.containsMatchIn(t) -> Decision.NO
-            yes.containsMatchIn(t) && Regex("\\b(all|everything|always)\\b").containsMatchIn(t) -> Decision.YES_ALL
-            yes.containsMatchIn(t) -> Decision.YES
-            else -> Decision.UNCLEAR
+    /**
+     * [p] would be asked by voice, but nobody is at the phone (screen off or locked): it waits, and Jarvis asks again
+     * once the phone is unlocked ([collectPermissions]). Said once for all requests that wait together.
+     */
+    private suspend fun waitForUnlock(p: Perm) {
+        handledPermissions.remove(p.key)
+        val first = synchronized(waitingUnlock) { waitingUnlock.isEmpty().also { waitingUnlock.add(p.key) } }
+        if (first) {
+            val text = L.jarvis.controller.unlockThePhoneToApproveValue(p.summary.take(90))
+            showNotice(text)
+            speakOut(text)
         }
     }
 
-    /** Resolves a waiting permission from a tool call. */
+    private fun plural(n: Int) = "$n request${if (n == 1) "" else "s"}"
+
+    /**
+     * Resolves a waiting permission from a tool call (the Jarvis model). Rejecting always works. The model approves only
+     * its own work's requests that are not risky, never the user's own chat on screen; the voice chat only while
+     * someone is at the phone. Everything it approves is shown to the user ([noteApproved]).
+     */
     fun resolve(key: String?, approve: Boolean, all: Boolean, reason: String?, caller: String = JarvisManagers.VOICE): String {
         val every = allPending()
         // each Jarvis chat answers only for its own work
@@ -2355,9 +2520,64 @@ object JarvisController {
         }
         val targets = if (all || key.isNullOrBlank()) list else list.filter { it.key == key }
         if (targets.isEmpty()) return "Nothing of yours is waiting for approval."
-        targets.forEach { if (approve) it.approve() else it.reject(reason) }
-        return "${if (approve) "Approved" else "Rejected"} ${targets.size} request${if (targets.size == 1) "" else "s"}."
+        if (!approve) {
+            targets.forEach { it.reject(reason) }
+            return "Rejected ${plural(targets.size)}."
+        }
+        if (caller == JarvisManagers.VOICE && !userPresent()) {
+            // they come back (to the user, or as a new event to you) once the phone is unlocked
+            targets.forEach { handledPermissions.remove(it.key); waitingUnlock.add(it.key) }
+            return "Nothing was approved: the phone is locked or its screen is off, so approvals wait until the user unlocks it. " +
+                "The app brings them back then; don't retry now."
+        }
+        val (mine, userOnly) = targets.partition { it.risk != Risk.RISKY && it.source != "screen" }
+        mine.forEach { it.approve(); noteApproved(it) }
+        val out = mutableListOf<String>()
+        if (mine.isNotEmpty()) out += "Approved ${plural(mine.size)}."
+        if (userOnly.isNotEmpty()) out += "Not approved: ${plural(userOnly.size)} only the user can approve (risky actions, and the " +
+            "requests of the chat on screen). Don't approve them for the user: they tap Approve in that chat, or answer when the app asks them by voice."
+        return out.joinToString(" ")
     }
+
+    private val approvedLines = ArrayDeque<String>()
+
+    /** "Jarvis approved: …" in Jarvis' conversation, on its notice chip and in a notification, so no approval goes unseen. */
+    private fun noteApproved(p: Perm) {
+        val text = L.jarvis.controller.jarvisApprovedValue(p.summary.take(140))
+        addLog("Jarvis", text)
+        showNotice(text)
+        runCatching {
+            val nm = androidx.core.app.NotificationManagerCompat.from(app)
+            if (!nm.areNotificationsEnabled()) return@runCatching
+            if (Build.VERSION.SDK_INT >= 26) {
+                val sys = app.getSystemService(android.app.NotificationManager::class.java)
+                if (sys.getNotificationChannel(APPROVALS_CHANNEL) == null) {
+                    sys.createNotificationChannel(android.app.NotificationChannel(APPROVALS_CHANNEL, L.jarvis.controller.jarvisApprovals,
+                        android.app.NotificationManager.IMPORTANCE_LOW).apply { description = L.jarvis.controller.whatJarvisApprovedForYouSo })
+                }
+            }
+            val lines = synchronized(approvedLines) {
+                approvedLines.addLast(text)
+                while (approvedLines.size > 5) approvedLines.removeFirst()
+                approvedLines.joinToString("\n")
+            }
+            val open = android.app.PendingIntent.getActivity(app, APPROVALS_NOTIF_ID,
+                android.content.Intent(app, ai.antigem.MainActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+            val n = androidx.core.app.NotificationCompat.Builder(app, APPROVALS_CHANNEL)
+                .setSmallIcon(ai.antigem.R.drawable.ic_jarvis_mic)
+                .setContentTitle(L.jarvis.controller.jarvisApprovals)
+                .setContentText(text)
+                .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(lines))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(APPROVALS_NOTIF_ID, n)
+        }
+    }
+
+    private const val APPROVALS_CHANNEL = "jarvis_approvals"
+    private const val APPROVALS_NOTIF_ID = 7741
 
     /** What [caller] may answer of what is waiting (each Jarvis chat answers only for its own work). */
     fun pendingFor(caller: String): List<Perm> = allPending().filter { canResolve(it, caller) }

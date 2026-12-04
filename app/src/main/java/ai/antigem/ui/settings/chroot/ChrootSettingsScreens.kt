@@ -16,6 +16,8 @@ import ai.antigem.data.local.chroot.ChrootScripts
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -380,7 +383,7 @@ fun ChrootManageScreen(
         val (stateText, stateColor) = when {
             s == null -> L.common.checking to AppColors.textSecondary
             s.error != null -> s.error to AppColors.danger
-            procs > 0 -> L.settings.chrootSettingsScreens.runningProcsProcessValueValue2(procs, if (procs == 1) "" else "es", (s.sinceEpochSec?.let { " · for ${formatAge(it)}" } ?: "")) to AppColors.success
+            procs > 0 -> L.settings.chrootSettingsScreens.runningProcesses(procs, (s.sinceEpochSec?.let { L.settings.chrootSettingsScreens.forAge(formatAge(it)) } ?: "")) to AppColors.success
             mounted -> L.settings.chrootSettingsScreens.mountedNothingRunning2 to AppColors.warning
             else -> L.common.stopped to AppColors.textSecondary
         }
@@ -667,9 +670,9 @@ private fun ChrootPackagesSection(install: ChrootInstall, cardBg: Color, cardBor
     val names = extra.split(Regex("[\\s,]+")).filter { it.isNotBlank() }
     ChrootSection(L.settings.chrootSettingsScreens.packages, "apt inside the chroot (as root)", Icons.Outlined.Inventory2, AppColors.success, cardBg, cardBorder) {
         ChrootPackageBundle.entries.forEach { b ->
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().toggleRowSemantics(b in bundles, { on -> bundles = if (on) bundles + b else bundles - b }, role = Role.Checkbox)) {
                 Checkbox(b in bundles, { on -> bundles = if (on) bundles + b else bundles - b },
-                    colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta))
+                    colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta), modifier = Modifier.mergedIntoRow())
                 Column(Modifier.weight(1f)) {
                     Text(b.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = AppColors.onBackground)
                     Text(b.description, fontSize = 11.sp, color = AppColors.textSecondary)
@@ -730,8 +733,8 @@ private fun ChrootUserSection(install: ChrootInstall, cardBg: Color, cardBorder:
 private fun formatAge(sinceEpochSec: Long): String {
     val secs = (System.currentTimeMillis() / 1000 - sinceEpochSec).coerceAtLeast(0)
     return when {
-        secs < 60 -> "${secs}s"
-        secs < 3600 -> "${secs / 60} min"
+        secs < 60 -> L.settings.chrootSettingsScreens.ageSeconds(secs)
+        secs < 3600 -> L.settings.chrootSettingsScreens.ageMinutes(secs / 60)
         secs < 86400 -> L.settings.chrootSettingsScreens.valueHValue2Min(secs / 3600, (secs % 3600) / 60)
         else -> L.settings.chrootSettingsScreens.valueDValue2H(secs / 86400, (secs % 86400) / 3600)
     }

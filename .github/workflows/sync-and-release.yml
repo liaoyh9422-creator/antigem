@@ -1,0 +1,432 @@
+name: Sync Upstream & Release (一键同步上游并发布)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '上游分支或标签 (默认 standalone)'
+        required: false
+        default: 'standalone'
+      update_zh_hans:
+        description: '同步最新社区简体中文包 (zh-hans.json)'
+        type: boolean
+        required: false
+        default: true
+      force_rebuild:
+        description: '即使当前版本 Release 已存在也强制重新编译发布'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+        with:
+          path: fork_repo
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Clone Upstream Repository
+        id: upstream
+        run: |
+          UPSTREAM_REF="${{ inputs.upstream_ref || 'standalone' }}"
+          if ! git clone --branch "$UPSTREAM_REF" https://github.com/SantoshKurmi/antigem.git build_src; then
+            git clone https://github.com/SantoshKurmi/antigem.git build_src
+            git -C build_src checkout "$UPSTREAM_REF"
+          fi
+          git -C build_src submodule update --init --depth 1 termux-am
+          echo "ref=${UPSTREAM_REF}" >> $GITHUB_OUTPUT
+          echo "sha=$(git -C build_src rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "short=$(git -C build_src rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          HAS_PAT="false"
+          if [ -n "${{ secrets.SYNC_PAT }}" ]; then
+            HAS_PAT="true"
+          fi
+          echo "has_pat=${HAS_PAT}" >> $GITHUB_OUTPUT
+
+      - name: Fetch Latest zh-hans.json & Apply Fork Overlays
+        id: overlay
+        run: |
+          mkdir -p /tmp/overlay
+          ZH_SOURCE="fork_repo"
+          if [ "${{ inputs.update_zh_hans }}" = "true" ]; then
+            ZH_URL="https://raw.githubusercontent.com/Santoshkurmi/antigem_languages/HEAD/languages/zh-Hans/zh-hans.json"
+            if curl -fsSL "$ZH_URL" -o /tmp/overlay/zh-hans.json && python3 -c '
+          import json
+          d = json.load(open("/tmp/overlay/zh-hans.json", encoding="utf-8"))
+          texts = d.get("texts") or d.get("strings") or {}
+          assert isinstance(texts, dict) and len(texts) > 100
+          ' 2>/dev/null; then
+              ZH_SOURCE="antigem_languages (HEAD)"
+            else
+              echo "::warning::无法下载或校验最新 zh-hans.json，回退使用仓库现有版本。"
+              cp fork_repo/app/src/main/assets/i18n/zh-hans.json /tmp/overlay/zh-hans.json
+            fi
+          else
+            cp fork_repo/app/src/main/assets/i18n/zh-hans.json /tmp/overlay/zh-hans.json
+          fi
+
+          mkdir -p build_src/app/src/main/assets/i18n
+          cp /tmp/overlay/zh-hans.json build_src/app/src/main/assets/i18n/zh-hans.json
+
+          ZH_INFO=$(python3 -c '
+          import json
+          d = json.load(open("/tmp/overlay/zh-hans.json", encoding="utf-8"))
+          texts = d.get("texts") or d.get("strings") or {}
+          print(f"{d.get(\"app_version\", \"unknown\")} ({len(texts)} keys)")
+          ')
+          echo "zh_source=${ZH_SOURCE}" >> $GITHUB_OUTPUT
+          echo "zh_info=${ZH_INFO}" >> $GITHUB_OUTPUT
+
+          if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > build_src/app/release.jks
+            echo "keystore_source=Secret (RELEASE_KEYSTORE_BASE64)" >> $GITHUB_OUTPUT
+          elif [ -f fork_repo/app/release.jks ]; then
+            cp fork_repo/app/release.jks build_src/app/release.jks
+            echo "keystore_source=Fork Repo (app/release.jks)" >> $GITHUB_OUTPUT
+          else
+            echo "::error::未找到签名密钥 (RELEASE_KEYSTORE_BASE64 与 app/release.jks 均不存在)。"
+            exit 1
+          fi
+
+          python3 - << 'PY'
+          import pathlib, re, sys
+
+          p = pathlib.Path("build_src/app/src/main/java/ai/antigem/i18n/LanguageManager.kt")
+          text = p.read_text(encoding="utf-8")
+          if '"zh-hans" in builtInIds()' in text:
+              print("LanguageManager.kt already sets zh-hans default.")
+              sys.exit(0)
+
+          pattern = re.compile(
+              r'^([ \t]*)val\s+id\s*=\s*p\.getString\("id",\s*ENGLISH\)\s*\?:\s*ENGLISH[ \t]*$',
+              re.MULTILINE,
+          )
+          m = pattern.search(text)
+          if not m:
+              print("::error::LanguageManager.kt 结构发生变化，未能定位默认语言初始化代码，请检查。")
+              sys.exit(1)
+
+          indent = m.group(1)
+          replacement = (
+              f'{indent}val defaultId = if (java.util.Locale.getDefault().language.equals("zh", true) '
+              f'&& "zh-hans" in builtInIds()) "zh-hans" else ENGLISH\n'
+              f'{indent}val id = p.getString("id", defaultId) ?: defaultId'
+          )
+          p.write_text(pattern.sub(replacement, text, count=1), encoding="utf-8")
+          print("Patched LanguageManager.kt to default to zh-hans for zh locales.")
+          PY
+
+      - name: Parse version.json & Check Existing Release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(python3 build_src/scripts/release_version.py name)
+          VERSION_CODE=$(python3 build_src/scripts/release_version.py code)
+          CHANNEL=$(python3 build_src/scripts/release_version.py channel)
+          CHANGELOG=$(python3 build_src/scripts/release_version.py changelog)
+          if [ "$CHANNEL" = "beta" ]; then
+            CHANGELOG="Beta for testing: it installs over the stable app and keeps your data. Going back to the stable version means waiting for the next stable release (or uninstalling).
+
+          ${CHANGELOG}"
+            echo "prerelease=true" >> $GITHUB_OUTPUT
+            echo "make_latest=false" >> $GITHUB_OUTPUT
+          else
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+            echo "make_latest=true" >> $GITHUB_OUTPUT
+          fi
+
+          META_NOTE="> Synced from \`SantoshKurmi/antigem@${{ steps.upstream.outputs.short }}\` | Built-in \`zh-hans.json\`: \`${{ steps.overlay.outputs.zh_info }}\`"
+          FULL_BODY="${META_NOTE}
+
+          ${CHANGELOG}"
+
+          echo "version_name=${VERSION_NAME}" >> $GITHUB_OUTPUT
+          echo "version_code=${VERSION_CODE}" >> $GITHUB_OUTPUT
+          echo "tag=v${VERSION_NAME}" >> $GITHUB_OUTPUT
+          echo "name=v${VERSION_NAME}" >> $GITHUB_OUTPUT
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          echo "$FULL_BODY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          if gh release view "v${VERSION_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "already_released=true" >> $GITHUB_OUTPUT
+            if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+              echo "should_build=true" >> $GITHUB_OUTPUT
+            else
+              echo "should_build=false" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "already_released=false" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Sync Upstream Into Fork Branch (A2 Mode when SYNC_PAT is set)
+        id: sync
+        run: |
+          if [ "${{ steps.upstream.outputs.has_pat }}" != "true" ]; then
+            echo "mode=A1 (no SYNC_PAT)" >> $GITHUB_OUTPUT
+            echo "synced=false" >> $GITHUB_OUTPUT
+            echo "target_sha=${{ github.sha }}" >> $GITHUB_OUTPUT
+            echo "未配置 SYNC_PAT Secret，以 A1 模式运行：跳过写回仓库分支，直接从上游源码叠加定制编译并发布 Release。"
+            exit 0
+          fi
+
+          if [ "${{ steps.upstream.outputs.ref }}" != "standalone" ]; then
+            echo "mode=A1 (custom ref ${{ steps.upstream.outputs.ref }})" >> $GITHUB_OUTPUT
+            echo "synced=false" >> $GITHUB_OUTPUT
+            echo "target_sha=${{ github.sha }}" >> $GITHUB_OUTPUT
+            echo "非 standalone 分支构建，跳过合并写回 standalone。"
+            exit 0
+          fi
+
+          echo "mode=A2 (SYNC_PAT enabled)" >> $GITHUB_OUTPUT
+          cd fork_repo
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor }}@users.noreply.github.com"
+          git remote add upstream https://github.com/SantoshKurmi/antigem.git 2>/dev/null || git remote set-url upstream https://github.com/SantoshKurmi/antigem.git
+          git fetch upstream standalone --tags
+
+          UP_IN_HEAD=false
+          if git merge-base --is-ancestor upstream/standalone HEAD; then
+            UP_IN_HEAD=true
+          fi
+          ZH_SAME=false
+          if [ -f app/src/main/assets/i18n/zh-hans.json ] && cmp -s /tmp/overlay/zh-hans.json app/src/main/assets/i18n/zh-hans.json; then
+            ZH_SAME=true
+          fi
+
+          if [ "$UP_IN_HEAD" = "true" ] && [ "$ZH_SAME" = "true" ]; then
+            echo "synced=false" >> $GITHUB_OUTPUT
+            echo "target_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+            echo "Fork standalone 分支与 zh-hans.json 均已是最新，无需推送新提交。"
+            exit 0
+          fi
+
+          if [ "$UP_IN_HEAD" != "true" ]; then
+            git merge --no-commit --no-ff upstream/standalone || true
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            for f in $CONFLICTS; do
+              case "$f" in
+                .github/workflows/release.yml)
+                  git checkout --theirs .github/workflows/release.yml
+                  python3 - << 'PY'
+          import pathlib, re
+          p = pathlib.Path(".github/workflows/release.yml")
+          text = p.read_text(encoding="utf-8")
+          text = re.sub(r"\n[ \t]*paths:\s*\n[ \t]*-\s*'version\.json'", "", text)
+          gh_open = "$" + "{{"
+          gh_close = "}}"
+          gh_repo_expr = f"{gh_open} github.repository {gh_close}"
+          gh_ks_expr = f"{gh_open} secrets.RELEASE_KEYSTORE_BASE64 {gh_close}"
+          text = re.sub(
+              r"(^[ \t]*)NETCAP_REPO:\s*\$\{\{\s*github\.repository\s*\}\}\n([ \t]*)run:\s*bash scripts/netcap_release/netcap_release\.sh ci",
+              lambda m: (
+                  f"{m.group(2)}run: |\n"
+                  f"{m.group(2)}  NETCAP_VER=$(python3 -c 'import json; print(json.load(open(\"netcap/release.json\"))[\"version\"])')\n"
+                  f"{m.group(2)}  if gh release view \"netcap-v$NETCAP_VER\" --repo SantoshKurmi/antigem >/dev/null 2>&1; then\n"
+                  f"{m.group(2)}    NETCAP_REPO=\"SantoshKurmi/antigem\" bash scripts/netcap_release/netcap_release.sh ci\n"
+                  f"{m.group(2)}  else\n"
+                  f"{m.group(2)}    NETCAP_REPO=\"{gh_repo_expr}\" bash scripts/netcap_release/netcap_release.sh ci\n"
+                  f"{m.group(2)}  fi"
+              ),
+              text,
+              flags=re.MULTILINE,
+          )
+          text = re.sub(
+              r"(^[ \t]*)- name: Restore Keystore from Secret\n[ \t]*run:\s*\|\n(?:[ \t]+.*\n)+?(?=\n?[ \t]*- name:)",
+              lambda m: (
+                  f"{m.group(1)}- name: Restore Keystore from Secret or Repo\n"
+                  f"{m.group(1)}  run: |\n"
+                  f"{m.group(1)}    if [ -n \"{gh_ks_expr}\" ]; then\n"
+                  f"{m.group(1)}      echo \"{gh_ks_expr}\" | base64 -d > app/release.jks\n"
+                  f"{m.group(1)}    elif [ -f app/release.jks ]; then\n"
+                  f"{m.group(1)}      echo \"Using tracked app/release.jks from repository.\"\n"
+                  f"{m.group(1)}    else\n"
+                  f"{m.group(1)}      echo \"Error: No release keystore found.\"\n"
+                  f"{m.group(1)}      exit 1\n"
+                  f"{m.group(1)}    fi\n"
+              ),
+              text,
+              flags=re.MULTILINE,
+          )
+          if "Upload APKs as Artifacts" not in text:
+              text = re.sub(
+                  r"(^[ \t]*)- name: Publish GitHub Release",
+                  lambda m: (
+                      f"{m.group(1)}- name: Upload APKs as Artifacts\n"
+                      f"{m.group(1)}  uses: actions/upload-artifact@v4\n"
+                      f"{m.group(1)}  with:\n"
+                      f"{m.group(1)}    name: AntiGem-Chinese-Release-APKs\n"
+                      f"{m.group(1)}    path: output/*\n\n"
+                      f"{m.group(1)}- name: Publish GitHub Release"
+                  ),
+                  text,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+          p.write_text(text, encoding="utf-8")
+          PY
+                  ;;
+                .github/workflows/sync-and-release.yml)
+                  git checkout --ours .github/workflows/sync-and-release.yml
+                  ;;
+                README.md)
+                  git checkout --ours README.md
+                  ;;
+                app/src/main/java/ai/antigem/i18n/LanguageManager.kt)
+                  git checkout --theirs app/src/main/java/ai/antigem/i18n/LanguageManager.kt
+                  python3 - << 'PY'
+          import pathlib, re, sys
+          p = pathlib.Path("app/src/main/java/ai/antigem/i18n/LanguageManager.kt")
+          text = p.read_text(encoding="utf-8")
+          if '"zh-hans" in builtInIds()' not in text:
+              pat = re.compile(r'^([ \t]*)val\s+id\s*=\s*p\.getString\("id",\s*ENGLISH\)\s*\?:\s*ENGLISH[ \t]*$', re.MULTILINE)
+              m = pat.search(text)
+              if not m:
+                  print("::error::Conflict resolution failed for LanguageManager.kt")
+                  sys.exit(1)
+              indent = m.group(1)
+              rep = (
+                  f'{indent}val defaultId = if (java.util.Locale.getDefault().language.equals("zh", true) '
+                  f'&& "zh-hans" in builtInIds()) "zh-hans" else ENGLISH\n'
+                  f'{indent}val id = p.getString("id", defaultId) ?: defaultId'
+              )
+              p.write_text(pat.sub(rep, text, count=1), encoding="utf-8")
+          PY
+                  ;;
+                *)
+                  echo "::error::无法自动解决的合并冲突文件: $f"
+                  exit 1
+                  ;;
+              esac
+            done
+          fi
+
+          mkdir -p app/src/main/assets/i18n
+          cp /tmp/overlay/zh-hans.json app/src/main/assets/i18n/zh-hans.json
+          git add -A
+          if git diff --cached --quiet && [ ! -f .git/MERGE_HEAD ]; then
+            echo "synced=false" >> $GITHUB_OUTPUT
+            echo "target_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          else
+            git commit -m "chore(sync): 同步上游 ${{ steps.upstream.outputs.short }} (${{ steps.version.outputs.version_name }}) 并更新简体中文包 [skip ci]"
+            git push origin standalone
+            echo "synced=true" >> $GITHUB_OUTPUT
+            echo "target_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set up Java 21
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Go
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'build_src/agy_ide_bridge/go.mod'
+
+      - name: Setup Gradle
+        if: steps.version.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Publish or check the Network Interceptor engine
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f scripts/netcap_release/netcap_release.sh ]; then
+            NETCAP_VER=$(python3 -c 'import json; print(json.load(open("netcap/release.json"))["version"])')
+            if gh release view "netcap-v${NETCAP_VER}" --repo SantoshKurmi/antigem >/dev/null 2>&1; then
+              NETCAP_REPO="SantoshKurmi/antigem" bash scripts/netcap_release/netcap_release.sh ci
+            else
+              NETCAP_REPO="${{ github.repository }}" bash scripts/netcap_release/netcap_release.sh ci
+            fi
+          fi
+
+      - name: Build Release APKs
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: |
+          chmod +x gradlew scripts/build_all_apks.sh
+          ./scripts/build_all_apks.sh --release
+
+      - name: Save arm64 R8 mapping
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+
+      - name: Build chroot Release APK
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: ./scripts/build_all_apks.sh --release --chroot
+
+      - name: Save chroot R8 mapping
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-chroot-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+
+      - name: Build x86_64 Release APK
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: ./scripts/build_all_apks.sh --release --x86_64
+
+      - name: Save x86_64 R8 mapping
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: build_src
+        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-x86_64-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+
+      - name: Upload APKs as Artifacts
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntiGem-Chinese-Release-APKs
+          path: build_src/output/*
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ steps.sync.outputs.target_sha || github.sha }}
+          name: ${{ steps.version.outputs.name }}
+          body: ${{ steps.version.outputs.changelog }}
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          make_latest: ${{ steps.version.outputs.make_latest }}
+          generate_release_notes: true
+          files: build_src/output/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write Job Summary
+        if: always()
+        run: |
+          {
+            echo "## Sync Upstream & Release 执行汇总"
+            echo "- **运行模式**：\`${{ steps.sync.outputs.mode }}\`（分支写回：\`${{ steps.sync.outputs.synced }}\`）"
+            echo "- **上游引用**：\`SantoshKurmi/antigem@${{ steps.upstream.outputs.ref }}\` (\`${{ steps.upstream.outputs.short }}\`)"
+            echo "- **构建版本**：\`${{ steps.version.outputs.tag }}\` (code \`${{ steps.version.outputs.version_code }}\`)"
+            echo "- **中文语言包**：\`${{ steps.overlay.outputs.zh_info }}\`（来源：${{ steps.overlay.outputs.zh_source }}）"
+            echo "- **签名密钥**：\`${{ steps.overlay.outputs.keystore_source }}\`"
+            echo "- **本次编译发布**：\`${{ steps.version.outputs.should_build }}\`（此前已发布：\`${{ steps.version.outputs.already_released }}\`）"
+            if [ "${{ steps.upstream.outputs.has_pat }}" != "true" ]; then
+              echo ""
+              echo "> 提示：当前以 **A1 模式**（免配置直接构建并发布 Release）运行。如需同时把上游合并提交同步写回仓库分支（**A2 模式**），可在仓库 **Settings → Secrets and variables → Actions** 中添加名为 \`SYNC_PAT\` 的 Personal Access Token（需含 \`repo\` 与 \`workflow\` 权限）。"
+            fi
+          } >> $GITHUB_STEP_SUMMARY

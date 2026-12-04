@@ -102,6 +102,8 @@ object AdbConnectManager {
         val pairedOnce: Boolean = false,
         /** Turn Wireless debugging back on by itself (after a reboot or Wi-Fi drop); needs [secureSettings]. */
         val autoWireless: Boolean = false,
+        /** Minutes Wireless debugging that AntiGem switched on may go unused before AntiGem switches it off; 0 = never. */
+        val wirelessIdleOffMin: Int = AdbConnectManager.DEFAULT_WIRELESS_IDLE_OFF_MIN,
         /** AntiGem holds WRITE_SECURE_SETTINGS (granted once through adb, Shizuku or root). */
         val secureSettings: Boolean = false,
         val grantingSecureSettings: Boolean = false
@@ -130,9 +132,12 @@ object AdbConnectManager {
                 autoReconnect = prefs.getBoolean("auto_reconnect", true),
                 pairedOnce = prefs.getBoolean("paired_once", false),
                 autoWireless = prefs.getBoolean("auto_wireless", false),
+                wirelessIdleOffMin = prefs.getInt(WIRELESS_IDLE_OFF_KEY, DEFAULT_WIRELESS_IDLE_OFF_MIN),
                 secureSettings = hasSecureSettings()
             )
         }
+        // AntiGem switched Wireless debugging on before the app last stopped: switch it off again after the idle time
+        if (prefs.getBoolean(WIRELESS_BY_ANTIGEM, false)) scheduleWirelessOff()
         // adbd picks a new port each time Wireless debugging turns on (also after Wi-Fi drops)
         runCatching {
             appContext.contentResolver.registerContentObserver(
@@ -140,6 +145,8 @@ object AdbConnectManager {
                 object : ContentObserver(Handler(Looper.getMainLooper())) {
                     override fun onChange(selfChange: Boolean) {
                         if (isWirelessDebuggingOn(appContext)) maybeAutoConnect()
+                        // off (by the user, Wi-Fi or us): a later "on" is AntiGem's only when AntiGem switches it on again
+                        else prefs.edit().putBoolean(WIRELESS_BY_ANTIGEM, false).apply()
                     }
                 }
             )
@@ -271,9 +278,58 @@ object AdbConnectManager {
             return false
         }
         return runCatching { Settings.Global.putInt(appContext.contentResolver, ADB_WIFI_ENABLED, 1) }
-            .onSuccess { Log.d(TAG, "Turned Wireless debugging on") }
+            .onSuccess {
+                Log.d(TAG, "Turned Wireless debugging on")
+                prefs.edit().putBoolean(WIRELESS_BY_ANTIGEM, true).apply()
+                scheduleWirelessOff() // also when nothing uses adb afterwards
+            }
             .onFailure { Log.w(TAG, "Turning Wireless debugging on failed: ${it.message}") }
             .isSuccess
+    }
+
+    private const val WIRELESS_BY_ANTIGEM = "wireless_turned_on_by_antigem"
+    /** Wireless debugging that AntiGem switched on goes off again after this many minutes without a tool using adb
+     *  (Settings → ADB Connect; 0 = it stays on). */
+    private const val WIRELESS_IDLE_OFF_KEY = "wireless_idle_off_min"
+    const val DEFAULT_WIRELESS_IDLE_OFF_MIN = 10
+    /** The choices offered in Settings → ADB Connect (0 = Off). */
+    val WIRELESS_IDLE_OFF_CHOICES = listOf(0, 5, 10, 15, 30, 60)
+    private var wirelessOffJob: kotlinx.coroutines.Job? = null
+
+    /** Sets the minutes for the above (0 = never) and restarts the wait with the new time. */
+    fun setWirelessIdleOff(minutes: Int) {
+        prefs.edit().putInt(WIRELESS_IDLE_OFF_KEY, minutes).apply()
+        _state.update { it.copy(wirelessIdleOffMin = minutes) }
+        if (prefs.getBoolean(WIRELESS_BY_ANTIGEM, false)) scheduleWirelessOff() else cancelWirelessOff()
+    }
+
+    @Synchronized
+    private fun cancelWirelessOff() {
+        wirelessOffJob?.cancel()
+        wirelessOffJob = null
+    }
+
+    /**
+     * Wireless debugging stays reachable for everyone on the Wi-Fi (paired keys only, but a leaked adbkey is enough):
+     * when AntiGem switched it on, it switches it off again once tools have not used adb for a while. When the user
+     * switched it on themselves, it is left alone.
+     */
+    @Synchronized
+    private fun scheduleWirelessOff() {
+        wirelessOffJob?.cancel()
+        wirelessOffJob = null
+        val minutes = prefs.getInt(WIRELESS_IDLE_OFF_KEY, DEFAULT_WIRELESS_IDLE_OFF_MIN)
+        if (minutes <= 0) return // the user chose Off: it stays on
+        wirelessOffJob = scope.launch {
+            delay(minutes * 60_000L)
+            if (!prefs.getBoolean(WIRELESS_BY_ANTIGEM, false)) return@launch
+            prefs.edit().putBoolean(WIRELESS_BY_ANTIGEM, false).apply()
+            if (isWirelessDebuggingOn(appContext) && hasSecureSettings()) {
+                runCatching { Settings.Global.putInt(appContext.contentResolver, ADB_WIFI_ENABLED, 0) }
+                    .onSuccess { Log.d(TAG, "Turned Wireless debugging off again (idle)") }
+                    .onFailure { Log.w(TAG, "Turning Wireless debugging off failed: ${it.message}") }
+            }
+        }
     }
 
     private fun report(message: String, isError: Boolean = false) =
@@ -458,12 +514,19 @@ object AdbConnectManager {
         }
         val host = _state.value.host
         try {
+            var searchError: String? = null
             val target = port ?: run {
                 _state.update { it.copy(busy = L.adb.connectManager.lookingForTheWirelessDebuggingPort) }
-                withTimeoutOrNull(25_000) { localServicePorts(CONNECT_SERVICE).first() }
+                withTimeoutOrNull(25_000) {
+                    // Android can refuse the Wi-Fi search (e.g. no local network permission): report it, don't crash
+                    try { localServicePorts(CONNECT_SERVICE).first() }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { searchError = e.message ?: L.adb.connectManager.mdnsDiscoveryFailed; null }
+                }
             }
             if (target == null) {
-                if (!quiet) report(L.adb.connectManager.couldntFindTheWirelessDebuggingPort, true)
+                // a refused search is shown even when quiet: the user has to change a setting to fix it
+                searchError?.let { report(it, true) } ?: run { if (!quiet) report(L.adb.connectManager.couldntFindTheWirelessDebuggingPort, true) }
                 return false
             }
             _state.update { it.copy(busy = L.adb.connectManager.connectingToHostTarget(host, target)) }
@@ -490,12 +553,15 @@ object AdbConnectManager {
     /** The connected device, connecting first when it was paired and Wireless debugging is on. Null when adb isn't usable. */
     suspend fun ensureConnected(): Device? {
         if (!::appContext.isInitialized) return null
+        // each use of adb by a tool restarts the idle time of a Wireless debugging AntiGem switched on
+        if (prefs.getBoolean(WIRELESS_BY_ANTIGEM, false)) scheduleWirelessOff()
         refreshNow()
         _state.value.connectedDevice?.let { return it }
         if (_state.value.adbInstalled != true || !_state.value.pairedOnce) return null
         if (!isWirelessDebuggingOn(appContext)) {
             if (!maybeTurnOnWireless()) return null
             // adbd needs a moment to come up (and Android may still ask about this Wi-Fi network)
+            scheduleWirelessOff()
             withTimeoutOrNull(8_000) { while (!isWirelessDebuggingOn(appContext)) delay(250) } ?: return null
             delay(1500)
         }
@@ -634,7 +700,11 @@ object AdbConnectManager {
             override fun onServiceLost(info: NsdServiceInfo) {}
             override fun onDiscoveryStarted(serviceType: String) {}
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { close(IllegalStateException("mDNS discovery failed ($errorCode)")) }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                // 7 = FAILURE_PERMISSION_DENIED (Android 17+): the user hasn't allowed searching the local network
+                val message = if (errorCode == 7) L.adb.connectManager.wifiSearchNotAllowed else "mDNS discovery failed ($errorCode)"
+                close(IllegalStateException(message))
+            }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
         nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)

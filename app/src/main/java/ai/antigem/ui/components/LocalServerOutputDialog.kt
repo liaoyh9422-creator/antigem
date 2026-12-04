@@ -1,5 +1,6 @@
 package ai.antigem.ui.components
 
+import ai.antigem.data.clipboard.SafeClipboard
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.compose.foundation.BorderStroke
@@ -55,6 +56,8 @@ fun LocalServerOutputDialog(
         mutableIntStateOf((initialFontSizeSp * density.density).roundToInt().coerceIn(16, 60))
     }
     var currentTerminalView by remember { mutableStateOf<TerminalView?>(null) }
+    // TalkBack's "Read terminal output": the whole log as selectable text
+    var a11yTranscript by remember { mutableStateOf<String?>(null) }
 
     // Live terminal redraw hook: listen to pty text updates and trigger onScreenUpdated/invalidate
     DisposableEffect(serverSession, currentTerminalView) {
@@ -179,9 +182,7 @@ fun LocalServerOutputDialog(
                                 if (text.isBlank()) {
                                     AppToastHelper.showToast(L.components.localServerOutput.theLogIsEmpty, ChatToastType.INFO)
                                 } else {
-                                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Server log", text))
-                                    AppToastHelper.showToast(L.components.localServerOutput.logCopied, ChatToastType.SUCCESS)
+                                    if (SafeClipboard.copy(context, "Server log", text)) AppToastHelper.showToast(L.components.localServerOutput.logCopied, ChatToastType.SUCCESS)
                                 }
                             },
                             modifier = Modifier.size(34.dp)
@@ -259,6 +260,7 @@ fun LocalServerOutputDialog(
                                     setTextSize(terminalTextSize)
                                     isFocusable = false
                                     isFocusableInTouchMode = false
+                                    addReadOutputA11yAction { a11yTranscript = it }
                                     setTerminalViewClient(object : TerminalViewClient {
                                         override fun onScale(scale: Float): Float {
                                             if (scale < 0.9f || scale > 1.1f) {
@@ -376,5 +378,10 @@ fun LocalServerOutputDialog(
                 }
             }
         }
+    }
+
+    // TalkBack's "Read terminal output" (the log's actions menu)
+    a11yTranscript?.let { text ->
+        SelectTextSheet(text, onDismiss = { a11yTranscript = null }, title = L.components.a11y.terminalOutput, plainText = true)
     }
 }

@@ -18,6 +18,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.TransferableContent
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
 import ai.antigem.theme.isAppInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -39,9 +44,11 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ImageNotSupported
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HeadsetMic
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -55,6 +62,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import android.net.Uri
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -153,6 +167,21 @@ fun LiveAudioWaveform(
  * - Single rounded container enclosing text field, attachments, [+] button, model selector pill, and voice recorder / send button.
  * - Dynamic microphone icon with native MediaRecorder audio recording, stop & attach, or direct send.
  */
+/**
+ * Lets the keyboard insert images into the box (Gboard asks the box which content it takes; without this it says
+ * "AntiGem doesn't support image insertion here") and lets Paste take a copied image. The files go to [onUris]; any text
+ * is left for the box to insert as usual.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+private fun Modifier.pastedFilesReceiver(onUris: (List<Uri>) -> Unit): Modifier = contentReceiver(object : ReceiveContentListener {
+    override fun onReceive(transferableContent: TransferableContent): TransferableContent? {
+        val uris = mutableListOf<Uri>()
+        val rest = transferableContent.consume { item -> item.uri?.also { uris += it } != null }
+        if (uris.isNotEmpty()) onUris(uris)
+        return rest
+    }
+})
+
 @Composable
 fun ChatInputBar(
     selectedModel: AiModel,
@@ -173,6 +202,11 @@ fun ChatInputBar(
     onRemoveAttachment: (String) -> Unit = {},
     onAddAttachment: (ChatAttachment) -> Unit = {},
     onAttachClick: () -> Unit = {},
+    /**
+     * Images or files put into the box from outside: the keyboard's clipboard or image insert (Gboard), or Paste of a
+     * copied image. They become attachments; pasted text still goes into the box. Null: the box takes text only.
+     */
+    onPasteUris: ((List<Uri>) -> Unit)? = null,
     onTranscribeAudioFile: ((File, onDone: (String) -> Unit, onError: (String) -> Unit) -> Unit)? = null,
     isTranscribingAudio: Boolean = false,
     speechManager: ai.antigem.data.audio.SpeechTranscriber? = null,
@@ -183,8 +217,13 @@ fun ChatInputBar(
     offlineMessage: String = L.components.chatInputBar.serverIsOfflineStartTheServer,
     /** The agent cannot read audio (Claude): the mic records and transcribes to text instead of attaching a file. */
     voiceNotesAsText: Boolean = false,
-    /** The agent has no voice input (OpenCode): no dictation or voice-note buttons; Send stays in their place. */
+    /** The agent has no voice input: no dictation or voice-note buttons; Send stays in their place. */
     voiceEnabled: Boolean = true,
+    /**
+     * The agent's model takes audio (Antigravity): the mic records a voice note it hears. Off: only dictation (the
+     * speech becomes text in the box), and an inactive Send where the mic was.
+     */
+    voiceNotesEnabled: Boolean = true,
     focusRequester: FocusRequester = remember { FocusRequester() },
     /** Messages sent while the agent was working, waiting to be delivered (card above the box). */
     queuedMessages: List<ai.antigem.domain.model.QueuedMessage> = emptyList(),
@@ -194,6 +233,12 @@ fun ChatInputBar(
     onStartVoiceCall: (() -> Unit)? = null,
     /** A voice call is running (the call button lights up and opens it). */
     voiceCallActive: Boolean = false,
+    /**
+     * The text box fills the height it is given (pass a [modifier] with a weight): a big editor, with the buttons row
+     * still at its bottom. Its button shows in the box's top-right corner from the third line of text on.
+     */
+    expanded: Boolean = false,
+    onExpandedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -249,6 +294,8 @@ fun ChatInputBar(
             return
         }
 
+        // set until the recorder has started, so a failed prepare()/start() releases it
+        var unstartedRecorder: MediaRecorder? = null
         try {
             val audioFile = File(context.cacheDir, "voice_note_${System.currentTimeMillis()}.m4a")
             currentRecordingFile = audioFile
@@ -259,6 +306,7 @@ fun ChatInputBar(
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
+            unstartedRecorder = recorder
 
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -268,6 +316,7 @@ fun ChatInputBar(
             recorder.setOutputFile(audioFile.absolutePath)
             recorder.prepare()
             recorder.start()
+            unstartedRecorder = null
 
             mediaRecorder = recorder
             isRecordingAudio = true
@@ -309,6 +358,7 @@ fun ChatInputBar(
             }
         } catch (e: Exception) {
             Log.e("ChatInputBar", "Failed to start recording: ${e.message}")
+            unstartedRecorder?.let { runCatching { it.release() } }
             Toast.makeText(context, L.components.chatInputBar.couldNotStartAudioRecording, Toast.LENGTH_SHORT).show()
         }
     }
@@ -446,13 +496,9 @@ fun ChatInputBar(
     startLiveDictationAction = { startLiveDictation() }
 
     fun stopLiveDictation() {
-        speechManager?.stopTranscriptionSession { finalText ->
-            if (finalText.isNotBlank()) {
-                val sep = if (baseTextBeforeDictation.isNotBlank() && !baseTextBeforeDictation.endsWith(" ")) " " else ""
-                val combined = baseTextBeforeDictation + sep + finalText
-                textFieldState.setTextAndPlaceCursorAtEnd(combined)
-            }
-        }
+        // The field already shows every utterance (finals via onFinalText, the unfinished one via onPartialText), so
+        // stop adds nothing; appending the stop text again duplicated it once the utterance had been finalized.
+        speechManager?.stopTranscriptionSession()
         isLiveDictating = false
         isDictationPaused = false
         recordMode = AudioRecordMode.VOICE_NOTE
@@ -600,6 +646,12 @@ fun ChatInputBar(
     val familyColor = if (selectedModel.family == ModelFamily.CLAUDE) ClaudeTerracotta else GeminiBlue
     val fileLinkHandler = LocalFileLinkHandler.current
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
+    // lines of the typed text (all of them, also those scrolled out of the 6-line box): the expand button from 3 on
+    var textLineCount by remember { mutableIntStateOf(0) }
+    val showExpandButton = expanded || textLineCount >= 3
+    val talkBackOn = rememberTalkBackOn()
+    // a voice note replaces the text box with the recording row: back to the normal size
+    LaunchedEffect(isRecordingAudio) { if (isRecordingAudio && expanded) onExpandedChange(false) }
 
     if (previewImageUrl != null) {
         FullScreenImageDialog(
@@ -611,11 +663,13 @@ fun ChatInputBar(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.background
+        // see-through over the theme's wallpaper (TEST, see ThemeExtras); the input card below stays solid
+        color = ai.antigem.theme.chatPartBackground()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (expanded) Modifier.fillMaxHeight() else Modifier)
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         ) {
             QueuedMessagesCard(
@@ -627,7 +681,9 @@ fun ChatInputBar(
 
             // Claude-style unified rounded input card
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (expanded) Modifier.weight(1f) else Modifier),
                 shape = RoundedCornerShape(24.dp),
                 color = ai.antigem.theme.AppColors.card,
                 border = BorderStroke(
@@ -662,6 +718,13 @@ fun ChatInputBar(
                                     if (isRecordingPaused) ai.antigem.theme.AppColors.warning
                                     else ai.antigem.theme.AppColors.danger.copy(alpha = pulseAlpha)
                                 )
+                                // TalkBack says "Recording" / "Recording paused" (remembered: the pulse redraws this every frame)
+                                .then(remember(isRecordingPaused) {
+                                    Modifier.semantics {
+                                        contentDescription = if (isRecordingPaused) L.components.a11y.recordingPaused else L.components.a11y.recording
+                                        liveRegion = LiveRegionMode.Polite
+                                    }
+                                })
                         )
 
                         Spacer(modifier = Modifier.width(6.dp))
@@ -711,7 +774,8 @@ fun ChatInputBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(26.dp)
-                                .padding(horizontal = 4.dp),
+                                .padding(horizontal = 4.dp)
+                                .clearAndSetSemantics { },
                             barColor = if (isRecordingPaused) ai.antigem.theme.AppColors.warning else ai.antigem.theme.AppColors.danger
                         )
 
@@ -793,6 +857,7 @@ fun ChatInputBar(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (expanded) Modifier.fillMaxHeight() else Modifier)
                             .padding(horizontal = 6.dp, vertical = 6.dp)
                     ) {
                         // Live Dictation Listening Banner with Pause / Resume and Stop
@@ -824,7 +889,7 @@ fun ChatInputBar(
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }
                                     )
 
                                     // Pause / Resume button
@@ -898,13 +963,20 @@ fun ChatInputBar(
                                         text = L.components.chatInputBar.transcribingAudioViaAgyHub,
                                         fontSize = 12.sp,
                                         color = ClaudeTerracotta,
-                                        fontWeight = FontWeight.Medium
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                                     )
                                 }
                             }
                         }
 
                         // 1. Text Field Area on Top
+                        val pasteReceiver = remember(onPasteUris) { onPasteUris?.let { Modifier.pastedFilesReceiver(it) } ?: Modifier }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (expanded) Modifier.weight(1f) else Modifier)
+                        ) {
                         TextField(
                         state = textFieldState,
                         placeholder = {
@@ -916,7 +988,9 @@ fun ChatInputBar(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (expanded) Modifier.fillMaxHeight() else Modifier)
                             .focusRequester(focusRequester)
+                            .then(pasteReceiver)
                             .padding(horizontal = 4.dp, vertical = 2.dp),
                         colors = TextFieldDefaults.colors(
                             focusedContainerColor = Color.Transparent,
@@ -932,9 +1006,33 @@ fun ChatInputBar(
                             fontSize = 15.sp,
                             lineHeight = 21.sp
                         ),
-                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                        // expanded: as tall as the box, longer text scrolls inside
+                        lineLimits = if (expanded) TextFieldLineLimits.MultiLine() else TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                        onTextLayout = { getResult -> textLineCount = getResult()?.lineCount ?: 0 },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
                     )
+                        // Expand / shrink, in the top-right corner beside the first line. The text ends 20dp before the
+                        // box's edge (the field's own padding), so the icon fits there without covering any of it.
+                        if (showExpandButton) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 4.dp, y = 14.dp)
+                                    .a11yMinTouchTarget(talkBackOn)
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button) { onExpandedChange(!expanded) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (expanded) Icons.Rounded.CloseFullscreen else Icons.Rounded.OpenInFull,
+                                    contentDescription = if (expanded) L.components.chatInputBar.shrinkTheTextBox else L.components.chatInputBar.expandTheTextBox,
+                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        }
 
                     // 2. Attachments Preview (if any)
                     if (attachments.isNotEmpty() || isUploadingAttachment) {
@@ -995,7 +1093,7 @@ fun ChatInputBar(
                                         // Clickable preview + name container
                                         Row(
                                             modifier = Modifier
-                                                .clickable {
+                                                .clickable(role = Role.Button, onClickLabel = L.common.open) {
                                                     if (att.reference && !isImg) {
                                                         // a file on the agent's machine: opened like any file link (encoded, the handler decodes);
                                                         // still copying: nothing to open yet
@@ -1059,7 +1157,7 @@ fun ChatInputBar(
                                                 ) {
                                                     AsyncImage(
                                                         model = imgSource,
-                                                        contentDescription = att.name,
+                                                        contentDescription = null,
                                                         contentScale = ContentScale.Crop,
                                                         modifier = Modifier.fillMaxSize()
                                                     )
@@ -1124,7 +1222,7 @@ fun ChatInputBar(
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Outlined.Close,
-                                                contentDescription = L.common.remove,
+                                                contentDescription = L.components.a11y.removeName(att.name),
                                                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                                 modifier = Modifier.size(13.dp)
                                             )
@@ -1142,7 +1240,7 @@ fun ChatInputBar(
                                 .fillMaxWidth()
                                 .padding(horizontal = 6.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable(onClick = onOpenModelSelector)
+                                .clickable(role = Role.Button, onClickLabel = L.components.chatInputBar.switchModel, onClick = onOpenModelSelector)
                                 .padding(horizontal = 4.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1239,6 +1337,10 @@ fun ChatInputBar(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(badgeColor.copy(alpha = 0.15f))
+                                                // TalkBack: "48.8% left" / "75% left this week" instead of "7 d 75%"
+                                                .clearAndSetSemantics {
+                                                    contentDescription = if (quota?.pillIsWeekly == true) L.components.a11y.quotaLeftWeekly(pctText) else L.components.a11y.quotaLeft(pctText)
+                                                }
                                                 .padding(horizontal = 4.dp, vertical = 1.dp)
                                         ) {
                                             Text(
@@ -1271,7 +1373,9 @@ fun ChatInputBar(
                                     1.dp,
                                     if (voiceCallActive) GeminiBlue else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
                                 ),
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .then(if (voiceCallActive) Modifier.semantics { stateDescription = L.common.active } else Modifier)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -1301,7 +1405,9 @@ fun ChatInputBar(
                                     1.dp,
                                     if (isLiveDictating) GeminiBlue.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
                                 ),
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .then(if (isLiveDictating) Modifier.semantics { stateDescription = L.common.active } else Modifier)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -1338,6 +1444,12 @@ fun ChatInputBar(
                             // Send, so the arrow (textSecondary) stays visible; it used to be textSecondary on textSecondary
                             val sendBlocked = !isAuth || !isOnline || attachmentsBusy
                             val sendBtnColor = if (sendBlocked) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f) else if (isBackgroundActive) ai.antigem.theme.AppColors.warning else ClaudeTerracotta
+                            val sendStateDesc = when {
+                                !isAuth -> L.common.needsSignIn
+                                attachmentsBusy -> L.components.chatInputBar.preparingAttachment
+                                !isOnline -> offlineMessage
+                                else -> null
+                            }
                             Surface(
                                 onClick = {
                                     val trimmed = textFieldState.text.toString().trim()
@@ -1361,7 +1473,9 @@ fun ChatInputBar(
                                 },
                                 shape = CircleShape,
                                 color = sendBtnColor,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .then(if (sendStateDesc != null) Modifier.semantics { stateDescription = sendStateDesc } else Modifier)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -1372,8 +1486,8 @@ fun ChatInputBar(
                                     )
                                 }
                             }
-                        } else if (!voiceEnabled) {
-                            // no voice input for this agent: an inactive Send until something is typed
+                        } else if (!voiceEnabled || !voiceNotesEnabled) {
+                            // no voice notes for this agent: an inactive Send until something is typed
                             Surface(
                                 onClick = {},
                                 enabled = false,

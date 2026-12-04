@@ -166,6 +166,7 @@ object GlobalContext {
         append("$h Showing things in this chat (paths absolute, no spaces, each on its own line)\n")
         append("- Image: `![caption](/abs/path/pic.png)` · Video: `![caption](/abs/path/clip.mp4)` (plays in the chat)\n")
         append("- File: `[name](/abs/path/file.ext)` (the user taps to open)\n")
+        append("- Live web page / mini app: a ```html_app block runs in the chat (one HTML document). Several files: name each block (```html_app:index.html, ```css:style.css, ```js:js/app.js …); relative links, ES module imports and fetch of those files work. A site on disk: put only the absolute path of its .html file in the block. alert(), confirm(), prompt() and new tabs don't work: show messages inside the page.\n")
         append("Show images, videos and documents you create this way instead of only naming the path.\n\n")
         append("$h Asking the user\n")
         append("Request vague or ambiguous? Don't guess: ask with your question tool (e.g. AskUserQuestion), all at once, with a few options.\n\n")
@@ -209,7 +210,7 @@ object GlobalContext {
      * [hasEarlierMessages]: the chat already has messages. Returns the prompt and, when the first-message context was
      * included, its fingerprint (record it with [markSent] once the chat id is known).
      */
-    fun wrap(chatId: String?, hasEarlierMessages: Boolean, text: String): Pair<String, String?> {
+    fun wrap(chatId: String?, hasEarlierMessages: Boolean, text: String, after: Boolean = false): Pair<String, String?> {
         val first = firstMessageBody()
         val fp = fingerprint()
         val known = chatId?.takeIf { it.isNotBlank() }?.let { id -> synchronized(sent) { sent[id] } }
@@ -234,7 +235,9 @@ object GlobalContext {
             }
         }
         if (sendFirst && !chatId.isNullOrBlank()) markSent(chatId, fp)
-        return (PromptExpansion.hidden(note) + text) to (if (sendFirst) fp else null)
+        // [after]: behind the message (one that starts with an agent's command, which must come first)
+        val wrapped = if (after) text + "\n\n" + PromptExpansion.hidden(note) else PromptExpansion.hidden(note) + text
+        return wrapped to (if (sendFirst) fp else null)
     }
 
     fun markSent(chatId: String, fp: String) {

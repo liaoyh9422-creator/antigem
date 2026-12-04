@@ -210,6 +210,7 @@ class LocalPtySession(
 
                 LocalEnvironmentManager.ensureGlibcEnvironment(context)
                 LocalEnvironmentManager.ensureClaudeWrapper(context)
+                LocalEnvironmentManager.ensureOpenCodeWrapper(context)
                 ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context)
                 LocalEnvironmentManager.ensureTermuxApiDispatcher(context)
                 TermuxRelocation.ensurePackageHooks(context)
@@ -996,9 +997,8 @@ class LocalPtySession(
     override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
         if (text.isEmpty()) return
         try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            val clip = android.content.ClipData.newPlainText("Terminal Text", text)
-            clipboard?.setPrimaryClip(clip)
+            // too big for the clipboard: SafeClipboard shows the error and nothing is copied
+            if (!ai.antigem.data.clipboard.SafeClipboard.copy(context, "Terminal Text", text)) return
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(context, L.local.terminalManager.copiedText, android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -1454,7 +1454,14 @@ object LocalTerminalManager {
         try {
             val session = ai.antigem.data.ssh.SshSessionFactory.open(user = user, host = host, port = port, pass = pass, connectTimeoutMs = 4000)
             try {
-                val dirArg = if (!workingDir.isNullOrBlank()) "-c \"$workingDir\" " else ""
+                // single-quoted: a folder name (from a cloned repo or an archive) like $(…) must never run on the server
+                val q = ai.antigem.data.remote.RemoteServerManager::q
+                val dirArg = when {
+                    workingDir.isNullOrBlank() -> ""
+                    workingDir == "~" -> "-c \"\$HOME\" "
+                    workingDir.startsWith("~/") -> "-c \"\$HOME\"${q(workingDir.substring(1))} "
+                    else -> "-c ${q(workingDir)} "
+                }
                 val cmd = UNIVERSAL_SSH_PATH +
                         "tmux set-option -g base-index 1 2>/dev/null; " +
                         "tmux set-option -g renumber-windows off 2>/dev/null; " +
@@ -1696,13 +1703,16 @@ object LocalTerminalManager {
     fun closeAll() {
         Log.d(TAG, "[Manager] closeAll requested")
         val current = _sessions.value
-        val firstSsh = current.firstOrNull { it.isSsh }
-        if (firstSsh != null) {
-            val host = firstSsh.sshHost
-            val port = firstSsh.sshPort
-            val user = firstSsh.sshUser
-            val pass = firstSsh.sshPass
-            val windowIndices = current.mapNotNull { it.tmuxWindowIndex }
+        // one kill command per SSH server, with only that server's tmux windows
+        val sshServers = current.filter { it.isSsh && it.tmuxWindowIndex != null }
+            .groupBy { Triple(it.sshHost, it.sshPort, it.sshUser) }
+        for (serverSessions in sshServers.values) {
+            val first = serverSessions.first()
+            val host = first.sshHost
+            val port = first.sshPort
+            val user = first.sshUser
+            val pass = first.sshPass
+            val windowIndices = serverSessions.mapNotNull { it.tmuxWindowIndex }
             managerScope.launch(Dispatchers.IO) {
                 try {
                     val session = ai.antigem.data.ssh.SshSessionFactory.open(user = user, host = host, port = port, pass = pass, connectTimeoutMs = 4000)

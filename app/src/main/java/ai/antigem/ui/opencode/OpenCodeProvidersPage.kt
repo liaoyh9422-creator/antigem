@@ -1,7 +1,5 @@
 package ai.antigem.ui.opencode
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -96,6 +94,8 @@ import ai.antigem.ui.components.OpenCodeAccent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 
 /** Subscriptions people sign in with most, shown as quick tiles (id → tile title and hint). */
 private val QUICK get() = listOf(
@@ -329,7 +329,7 @@ private fun ModelsCard(backend: OpenCodeChatBackend) {
                     val visible = models.filter { query.isBlank() || it.displayName.contains(query, true) || it.id.contains(query, true) }
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                         items(visible, key = { it.id }) { m ->
-                            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp).toggleRowSemantics(m.id !in hiddenModels, { backend.setModelEnabled(m.id, it) }, enabled = providerOn), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(
                                         m.displayName, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -339,7 +339,7 @@ private fun ModelsCard(backend: OpenCodeChatBackend) {
                                 }
                                 Switch(
                                     checked = m.id !in hiddenModels, onCheckedChange = { backend.setModelEnabled(m.id, it) },
-                                    enabled = providerOn, colors = switchColors
+                                    enabled = providerOn, colors = switchColors, modifier = Modifier.mergedIntoRow()
                                 )
                             }
                         }
@@ -506,7 +506,7 @@ private fun ProviderSignInSheet(backend: OpenCodeChatBackend, integ: OpenCodeAut
                                 Text(code, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, letterSpacing = 2.sp,
                                     modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
                                 IconButton(onClick = {
-                                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Code", code))
+                                    ai.antigem.data.security.SecretClipboard.copy(context, "Code", code)
                                     toast(L.opencode.providers.codeCopied)
                                 }) { Icon(Icons.Outlined.ContentCopy, L.opencode.providers.copyCode, tint = OpenCodeAccent) }
                             }
@@ -518,7 +518,7 @@ private fun ProviderSignInSheet(backend: OpenCodeChatBackend, integ: OpenCodeAut
                     }
                     Button(
                         onClick = {
-                            if (code != null) (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Code", code))
+                            if (code != null) ai.antigem.data.security.SecretClipboard.copy(context, "Code", code)
                             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(a.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                                 .onFailure { toast(L.opencode.providers.noBrowserToOpenThePage, ok = false) }
                         },
@@ -535,7 +535,7 @@ private fun ProviderSignInSheet(backend: OpenCodeChatBackend, integ: OpenCodeAut
                         Spacer(Modifier.width(8.dp))
                         val left = a.expiresAt?.let { ((it - now) / 1000).coerceAtLeast(0) }
                         Text(
-                            L.opencode.providers.waitingForYouToFinishSigning((left?.let { " · ${it / 60}:${String.format("%02d", it % 60)} left" } ?: "")),
+                            L.opencode.providers.waitingForYouToFinishSigning((left?.let { L.opencode.providers.timeLeft("${it / 60}:${String.format("%02d", it % 60)}") } ?: "")),
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                         )
                     }
@@ -627,7 +627,7 @@ private fun ProviderSignInSheet(backend: OpenCodeChatBackend, integ: OpenCodeAut
                                             attempt = a
                                             now = System.currentTimeMillis()
                                             // a device code or a browser page: open it right away (the code is copied first)
-                                            a.userCode?.let { c -> (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Code", c)) }
+                                            a.userCode?.let { c -> ai.antigem.data.security.SecretClipboard.copy(context, "Code", c) }
                                             if (a.url.isNotBlank() && a.userCode == null) {
                                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(a.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                                             }

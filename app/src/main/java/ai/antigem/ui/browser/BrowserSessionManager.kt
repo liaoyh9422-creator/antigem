@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -15,6 +16,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.view.DragEvent
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -48,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import kotlin.coroutines.resume
 import ai.antigem.i18n.L
+import kotlinx.coroutines.launch
 
 /**
  * Diagnostic Console Log entry captured from a live WebView tab.
@@ -150,6 +153,13 @@ class BrowserTabSession(
     var agentZoomPinned = false
     var pendingDialog by mutableStateOf<BrowserJsDialog?>(null)
 
+    /** What an agent asked this tab not to load ([ResourceBlocker] flags; 0 = everything loads) and how much it stopped. */
+    @Volatile var blockMask: Int = 0
+    val blockedCount = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The tab whose page opened this one (window.open / target=_blank), for DevTools clients' popup events. */
+    @Volatile var openerTabId: String? = null
+
     /** True while the user must not interact with the page (overlay shown, keyboard kept away). */
     val blocksUserInput: Boolean
         get() = aiBusy || (aiLocked && !userUnlocked)
@@ -248,6 +258,7 @@ class BrowserTabSession(
         put("consoleErrorCount", consoleLogs.count { it.level == "ERROR" })
         put("networkErrorCount", networkErrors.size)
         if (agentLocked) put("lockedByAgent", true)
+        if (blockMask != 0) put("blocking", ResourceBlocker.describe(blockMask)).put("blockedRequests", blockedCount.get())
         pendingDialog?.let { put("dialog", JSONObject().put("type", it.type).put("message", it.message.take(300))) }
     }
 }
@@ -261,6 +272,19 @@ private const val MAX_IN_PAGE_UPLOAD_BYTES = 25L * 1024 * 1024
  * interaction dispatching, and console log aggregation.
  */
 class BrowserSessionManager private constructor() {
+    /** LAN hosts whose certificate the user accepted, as "host|fingerprint" (until the app restarts). */
+    private val acceptedLanCerts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun sslFingerprint(error: android.net.http.SslError?): String {
+        val cert = error?.certificate ?: return ""
+        if (android.os.Build.VERSION.SDK_INT >= 29) cert.x509Certificate?.let { x ->
+            return java.security.MessageDigest.getInstance("SHA-256").digest(x.encoded).joinToString("") { "%02x".format(it) }
+        }
+        return listOf(cert.issuedTo?.dName, cert.issuedBy?.dName, cert.validNotBeforeDate?.time, cert.validNotAfterDate?.time).joinToString("|")
+    }
+
+    /** Asks before a page opens another app (item 36). */
+    private val confirmScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
 
     companion object {
         private const val TAG = "BrowserSessionManager"
@@ -557,9 +581,7 @@ class BrowserSessionManager private constructor() {
         val focusable: Boolean,
         val focusableInTouchMode: Boolean,
         val supportZoom: Boolean,
-        val builtInZoomControls: Boolean,
-        val softInputMode: Int?,
-        val altFocusableIm: Boolean?
+        val builtInZoomControls: Boolean
     )
 
     private val automationInputStates = mutableMapOf<String, AutomationInputState>()
@@ -585,8 +607,11 @@ class BrowserSessionManager private constructor() {
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        WebView.setWebContentsDebuggingEnabled(true)
+        // no longer on for good: only while plugins, browser_mcp or REA use DevTools (WebDebug); debug builds keep it on
+        if (ai.antigem.BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         loadShortcutsIfNeeded(context)
+        // the Automation endpoint listens again if the user left it on (off the main thread; once)
+        ai.antigem.ui.browser.mcp.CdpEndpoint.restore(context)
     }
 
     fun getActiveTab(): BrowserTabSession? {
@@ -636,10 +661,13 @@ class BrowserSessionManager private constructor() {
     }
 
     fun closeAllTabs() {
+        // tabs is cleared below, before this post runs: work on a copy
+        val closing = tabs.toList()
         mainHandler.post {
-            tabs.forEach { tabToRemove ->
+            closing.forEach { tabToRemove ->
                 try {
-                    setAutomationInput(tabToRemove, false)
+                    // now, not posted again: the WebView is destroyed just below
+                    restoreAutomationInput(tabToRemove.id)
                     tabToRemove.webView?.onPause()
                     tabToRemove.webView?.let { wv ->
                         (wv.parent as? ViewGroup)?.removeView(wv)
@@ -696,7 +724,7 @@ class BrowserSessionManager private constructor() {
     fun clearAllBrowsingData(context: Context, onDone: () -> Unit = {}) {
         mainHandler.post {
             val ctx = context.applicationContext
-            tabs.forEach { setAutomationInput(it, false) }
+            tabs.forEach { restoreAutomationInput(it.id) }
             // HTTP cache is shared by all WebViews, but clearing it needs an instance
             val tabView = tabs.firstNotNullOfOrNull { it.webView }
             val cacheView = tabView ?: WebView(ctx)
@@ -844,13 +872,23 @@ class BrowserSessionManager private constructor() {
 
     /** Whether a DevTools session (the extension host's or the browser MCP's) may be attached to [tab]. */
     private fun hasDevTools(tab: BrowserTabSession) =
-        BrowserExtensionManager.instance.isHostRunning() || BrowserCdp.isAttached(tab.id)
+        BrowserExtensionManager.instance.isHostRunning() || BrowserCdp.isAttached(tab.id) ||
+            ai.antigem.data.rea.ReaWebBridge.hasDevTools(tab.id)
 
     /** Detaches every DevTools session from [tab] (Google sign-in must load without one), then runs [then] on the main thread. */
     private fun releaseDevTools(tab: BrowserTabSession, then: () -> Unit) {
+        // REA's and the Automation endpoint's connections to this tab (closing a socket does not block)
+        ai.antigem.data.rea.ReaWebBridge.releaseTab(tab.id)
         BrowserCdp.releaseThen(tab.id) {
             if (BrowserExtensionManager.instance.isHostRunning()) BrowserExtensionManager.instance.releaseTab(tab, then) else then()
         }
+    }
+
+    /** Sets what [tab] does not load ([ResourceBlocker] flags). Main thread; images switch at once, the rest from the next request. */
+    fun setResourceBlocking(tab: BrowserTabSession, mask: Int) {
+        if (tab.blockMask != mask) tab.blockedCount.set(0)
+        tab.blockMask = mask
+        tab.webView?.settings?.blockNetworkImage = mask and ResourceBlocker.IMAGES != 0
     }
 
     fun toggleDesktopMode(tab: BrowserTabSession?, context: Context? = null) {
@@ -938,8 +976,36 @@ class BrowserSessionManager private constructor() {
         } catch (_: Exception) {}
         tab.webView = null
 
-        val wv = object : WebView(context) {
+        // A tab outlives the screen it was made on (this manager is app-wide), so the WebView's context is pointed
+        // at the Activity it is shown in each time it is put on a screen: Chromium then never asks a closed Activity
+        // for anything (a drop onto the page asked a closed one for drag permissions and crashed the app).
+        val screenContext = MutableContextWrapper(activityOrNull(context) ?: context)
+        val wv = object : WebView(screenContext) {
             private fun blocksFlowInput() = tab.blocksUserInput || tab.agentInputLock
+
+            override fun onAttachedToWindow() {
+                var p = parent
+                while (p is View) {
+                    val activity = activityOrNull(p.context)
+                    if (activity != null) {
+                        if (screenContext.baseContext !== activity) screenContext.baseContext = activity
+                        break
+                    }
+                    p = p.parent
+                }
+                super.onAttachedToWindow()
+            }
+
+            // Safety net: a drop the system refuses (e.g. its Activity closed mid-drag) is ignored instead of crashing
+            override fun onDragEvent(event: DragEvent): Boolean = try {
+                super.onDragEvent(event)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Drop on tab ${tab.id} refused", e)
+                false
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Drop on tab ${tab.id} refused", e)
+                false
+            }
 
             // While AI automation drives this tab, page input focus must never bring up the soft keyboard
             override fun onCheckIsTextEditor(): Boolean = if (blocksFlowInput()) false else super.onCheckIsTextEditor()
@@ -979,6 +1045,8 @@ class BrowserSessionManager private constructor() {
                 javaScriptCanOpenWindowsAutomatically = true
 
                 BrowserIdentity.applyTo(this, context, tab.isDesktopMode)
+                // an agent's browser_open_url block=["images"] (popups inherit it from their opener)
+                blockNetworkImage = tab.blockMask and ResourceBlocker.IMAGES != 0
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     isAlgorithmicDarkeningAllowed = false
@@ -1103,12 +1171,39 @@ class BrowserSessionManager private constructor() {
                     // e.g. https://cdn.example/lib/10.0.2/x.js or ?r=localhost would skip TLS checks.
                     val host = try { Uri.parse(reqUrl).host?.lowercase() } catch (_: Exception) { null } ?: ""
                     val isIpv4 = host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))
-                    val isLocal = host == "localhost" || host == "127.0.0.1" ||
-                        (isIpv4 && (host.startsWith("192.168.") || host.startsWith("10.0.")))
-                    
-                    // For local development on localhost/127.0.0.1, automatically bypass self-signed SSL errors so dev servers load seamlessly
-                    if (isLocal) {
+                    // loopback can't be intercepted from the network: local dev servers' self-signed certificates load
+                    if (host == "localhost" || host == "127.0.0.1") {
                         handler?.proceed()
+                        return
+                    }
+                    // a LAN address (router, NAS): the user decides, once per host and certificate, after seeing the problem
+                    val isLan = isIpv4 && (host.startsWith("192.168.") || host.startsWith("10.") ||
+                        Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host))
+                    if (isLan && handler != null) {
+                        val certKey = host + "|" + sslFingerprint(error)
+                        if (certKey in acceptedLanCerts) {
+                            handler.proceed()
+                            return
+                        }
+                        val problem = when (error?.primaryError) {
+                            android.net.http.SslError.SSL_UNTRUSTED -> L.browser.sessionManager.untrustedCertificateAuthoritySelfSigned
+                            android.net.http.SslError.SSL_EXPIRED -> L.browser.sessionManager.sslCertificateExpired
+                            android.net.http.SslError.SSL_IDMISMATCH -> L.browser.sessionManager.hostnameMismatch
+                            android.net.http.SslError.SSL_NOTYETVALID -> L.browser.sessionManager.certificateNotYetValid
+                            else -> L.browser.sessionManager.sslHandshakeSecurityFailure
+                        }
+                        confirmScope.launch {
+                            val ok = ai.antigem.data.security.UserConfirm.ask(
+                                context, L.browser.sessionManager.certificateProblemOnHost(host),
+                                L.browser.sessionManager.problemNNonYourOwnNetwork(problem), L.browser.sessionManager.continueToThisSite
+                            )
+                            if (ok) {
+                                acceptedLanCerts.add(certKey)
+                                handler.proceed()
+                            } else {
+                                handler.cancel()
+                            }
+                        }
                         return
                     }
 
@@ -1145,7 +1240,22 @@ class BrowserSessionManager private constructor() {
                     tab.cancelLoadingWatchdog(mainHandler)
                     tab.lastError = err
                     tab.isLoading = false
-                    return super.onRenderProcessGone(view, detail)
+                    // every WebView of the app shares one renderer: one that leaves its death unhandled (returns false)
+                    // makes Chromium kill the whole app, also when another view's page (a chat block) was what died.
+                    // This view can't be used again: it leaves its tab, which builds a new one when it is shown again
+                    // (ensureWebViewAttached)
+                    if (view != null) {
+                        if (tab.webView === view) tab.webView = null
+                        ai.antigem.ui.components.ChatWebViewCache.destroyView(view, rendererAlive = false)
+                    }
+                    return true
+                }
+
+                // Resources an agent asked this tab not to load (browser_open_url block=…): one field read while it blocks nothing
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val mask = tab.blockMask
+                    if (mask == 0 || request == null) return null
+                    return ResourceBlocker.check(mask, request)?.also { tab.blockedCount.incrementAndGet() }
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1196,14 +1306,19 @@ class BrowserSessionManager private constructor() {
                         }
                         return false
                     }
-                    return try {
-                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
-                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(intent)
-                        true
-                    } catch (_: Exception) {
-                        false
+                    // another app (tel:, market:, antigem-miniapp:, …) only from the page itself, on the user's tap (or a
+                    // redirect right after one), and after the user agrees: a page or an iframe can't launch apps alone
+                    if (!request.isForMainFrame || !(request.hasGesture() || request.isRedirect)) return true
+                    confirmScope.launch {
+                        val ok = ai.antigem.data.security.UserConfirm.ask(
+                            context, L.browser.sessionManager.openInAnotherApp,
+                            L.browser.sessionManager.thePageWantsToOpenThis(uri.toString().take(300)), L.common.open
+                        )
+                        if (ok) runCatching {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
                     }
+                    return true
                 }
             }
 
@@ -1226,8 +1341,11 @@ class BrowserSessionManager private constructor() {
                     if (!isUserGesture) return false
                     val popupTab = BrowserTabSession(initialUrl = "", initialTitle = "New Tab").also {
                         it.isDesktopMode = tab.isDesktopMode
+                        it.blockMask = tab.blockMask
+                        it.openerTabId = tab.id
                     }
-                    transport.webView = createWebView(context, popupTab, isDark, loadInitialUrl = false)
+                    // the opener's context: the Activity it is shown in now, not the one it was made on
+                    transport.webView = createWebView(view?.context ?: context, popupTab, isDark, loadInitialUrl = false)
                     // A tab the browser MCP opens from a locked tab is locked too
                     BrowserAgentLock.inherit(popupTab, tab)
                     tabs.add(popupTab)
@@ -1762,6 +1880,13 @@ class BrowserSessionManager private constructor() {
         }
     }
 
+    /** The Activity [context] belongs to (looking through wrappers), or null. */
+    private fun activityOrNull(context: Context?): Activity? {
+        var c = context
+        while (c is ContextWrapper && c !is Activity) c = c.baseContext
+        return c as? Activity
+    }
+
     private fun activityOf(view: WebView): Activity? {
         var context = view.context
         while (context is ContextWrapper && context !is Activity) context = context.baseContext
@@ -1771,7 +1896,12 @@ class BrowserSessionManager private constructor() {
         return context as? Activity
     }
 
-    /** Native input/gesture lock for Flow automation; JavaScript focus and trusted touch still work. */
+    /**
+     * Native input/gesture lock for Flow automation; JavaScript focus and trusted touch still work. Like the agent lock
+     * ([ai.antigem.ui.browser.mcp.BrowserAgentLock]) only this tab's page is cut off from the keyboard (no focus, no
+     * input connection, inputmode=none): the app window is left alone so chat and Jarvis keep their keyboard while a
+     * plugin drives the browser.
+     */
     fun setAutomationInput(tab: BrowserTabSession, enabled: Boolean) {
         mainHandler.post {
             if (!enabled || !tab.aiBusy) {
@@ -1780,17 +1910,14 @@ class BrowserSessionManager private constructor() {
             }
             val view = tab.webView ?: return@post
             val previous = automationInputStates[tab.id]
-            val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             if (previous?.view !== view) {
                 automationInputStates[tab.id] = AutomationInputState(
                     view, view.isFocusable, view.isFocusableInTouchMode,
-                    view.settings.supportZoom(), view.settings.builtInZoomControls,
-                    previous?.softInputMode ?: activityOf(view)?.window?.attributes?.softInputMode,
-                    previous?.altFocusableIm ?: activityOf(view)?.window?.attributes?.flags?.let {
-                        it and WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM != 0
-                    }
+                    view.settings.supportZoom(), view.settings.builtInZoomControls
                 )
-                imm?.hideSoftInputFromWindow(view.windowToken, 0)
+                val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                // Only hide a keyboard the page opened: the user may be typing elsewhere in the app
+                if (view.hasFocus()) imm?.hideSoftInputFromWindow(view.windowToken, 0)
                 view.clearFocus()
                 view.isFocusableInTouchMode = false
                 view.isFocusable = false
@@ -1799,33 +1926,27 @@ class BrowserSessionManager private constructor() {
             }
             view.settings.setSupportZoom(false)
             view.settings.builtInZoomControls = false
-            // Block IME interaction at the window too: newly mounted picker inputs can focus
-            // before the page's inputmode observer runs.
-            activityOf(view)?.window?.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
-            activityOf(view)?.window?.setSoftInputMode(
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-            )
             view.evaluateJavascript(BrowserAutomationScripts.inputLock(true), null)
         }
     }
 
+    /** Main thread. A destroyed WebView throwing here must not break the caller (closing tabs). */
     private fun restoreAutomationInput(tabId: String): Boolean {
         val state = automationInputStates.remove(tabId) ?: return false
         val view = state.view
-        view.evaluateJavascript(BrowserAutomationScripts.inputLock(false), null)
-        view.clearFocus()
-        view.settings.setSupportZoom(state.supportZoom)
-        view.settings.builtInZoomControls = state.builtInZoomControls
-        view.isFocusableInTouchMode = state.focusableInTouchMode
-        view.isFocusable = state.focusable
-        state.softInputMode?.let { activityOf(view)?.window?.setSoftInputMode(it) }
-        state.altFocusableIm?.let { enabled ->
-            val flag = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-            activityOf(view)?.window?.setFlags(if (enabled) flag else 0, flag)
-        }
-        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(view.windowToken, 0)
-        imm?.restartInput(view)
+        runCatching {
+            view.evaluateJavascript(BrowserAutomationScripts.inputLock(false), null)
+            val hadFocus = view.hasFocus()
+            view.clearFocus()
+            view.settings.setSupportZoom(state.supportZoom)
+            view.settings.builtInZoomControls = state.builtInZoomControls
+            view.isFocusableInTouchMode = state.focusableInTouchMode
+            view.isFocusable = state.focusable
+            val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            // Only a keyboard the page had: hiding by window token would also close the user's chat keyboard
+            if (hadFocus) imm?.hideSoftInputFromWindow(view.windowToken, 0)
+            imm?.restartInput(view)
+        }.onFailure { Log.w(TAG, "restoring automation input for tab $tabId", it) }
         return true
     }
 

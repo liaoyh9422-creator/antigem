@@ -2,14 +2,8 @@ package ai.antigem.ui.models
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,13 +12,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -51,8 +42,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +94,10 @@ fun ModelSelectorBottomSheet(
 
     val groups = remember(quotaSummary) { AgyQuotaGroups.groups(quotaSummary) }
     val families = remember(availableModels) { groupModelsByBaseName(availableModels) }
+    // the open chat's thinking level ("high"): picking another model keeps it when that model has it
+    val currentLevel = remember(availableModels, selectedModelId) {
+        availableModels.firstOrNull { it.id == selectedModelId }?.let { m -> m.levelKey.ifBlank { m.tier.orEmpty() } }.orEmpty()
+    }
     val sections = remember(groups, families, overrides) {
         if (groups.isEmpty()) {
             listOf(AgySection(null, families))
@@ -113,8 +109,9 @@ fun ModelSelectorBottomSheet(
     }
     // the status bar's height, read once: it does not change while the sheet moves
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    // opens at half height like the Claude Code picker; swipe up (or scroll the list) for the full list
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    // opens at half height like the Claude Code picker; swipe up (or scroll the list) for the full list.
+    // Full height while TalkBack is on (a half-open sheet needs a two-finger drag there).
+    val sheetState = ai.antigem.ui.components.rememberSheetStateFullUnderTalkBack()
     val scope = rememberCoroutineScope()
 
     ModalBottomSheet(
@@ -179,6 +176,7 @@ fun ModelSelectorBottomSheet(
                             AgyModelCard(
                                 family = family,
                                 selectedModelId = selectedModelId,
+                                currentLevel = currentLevel,
                                 accent = accent,
                                 editing = editing,
                                 groupControl = if (editing) {
@@ -237,11 +235,15 @@ private fun NoModelsCard() {
     }
 }
 
-/** One model (all its thinking tiers) as a card, styled like the Claude Code picker's rows. */
+/**
+ * One model as a card, styled like the Claude Code picker's rows. Its thinking levels are listed; the level itself is
+ * picked with the chat's Thinking chip.
+ */
 @Composable
 private fun AgyModelCard(
     family: SubGroupedModel,
     selectedModelId: String,
+    currentLevel: String,
     accent: Color,
     editing: Boolean,
     groupControl: (@Composable () -> Unit)?,
@@ -256,12 +258,13 @@ private fun AgyModelCard(
         label = "model_card_border"
     )
     Surface(
-        onClick = { onSelect((active ?: defaultVariant(variants)).model.id) },
+        onClick = { onSelect((active ?: variantWithLevel(variants, currentLevel) ?: defaultVariant(variants)).model.id) },
         enabled = !editing,
         shape = RoundedCornerShape(14.dp),
         color = ai.antigem.theme.AppColors.card,
         border = BorderStroke(if (isActive) 1.5.dp else 1.dp, borderColor),
-        modifier = modifier.fillMaxWidth()
+        // TalkBack: "Selected" / "Not selected"
+        modifier = modifier.fillMaxWidth().semantics { this.selected = isActive }
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -291,91 +294,19 @@ private fun AgyModelCard(
                 }
             }
             if (variants.size > 1) {
-                Spacer(Modifier.height(10.dp))
-                TierSelector(variants, selectedModelId, accent, enabled = !editing, onSelect = onSelect)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    L.models.modelSelectorBottom.thinkingLevelsLevels(variants.joinToString(" · ") { levelName(it) }),
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             if (groupControl != null) {
                 Spacer(Modifier.height(10.dp))
                 groupControl()
             }
-        }
-    }
-}
-
-/** Low / Medium / High as one track with a highlight that slides to the chosen tier. */
-@Composable
-private fun TierSelector(
-    variants: List<ModelVariant>,
-    selectedModelId: String,
-    accent: Color,
-    enabled: Boolean,
-    onSelect: (String) -> Unit
-) {
-    val selIdx = variants.indexOfFirst { it.model.id == selectedModelId }
-    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    BoxWithConstraints(
-        Modifier.fillMaxWidth().height(36.dp).clip(RoundedCornerShape(10.dp)).background(track).padding(3.dp)
-    ) {
-        val segment = maxWidth / variants.size
-        val offset by animateDpAsState(
-            segment * selIdx.coerceAtLeast(0),
-            spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-            label = "tier_offset"
-        )
-        val highlight by animateFloatAsState(if (selIdx >= 0) 1f else 0f, label = "tier_highlight")
-        Box(
-            Modifier.offset(x = offset).width(segment).fillMaxHeight()
-                .graphicsLayer { alpha = highlight }
-                .clip(RoundedCornerShape(8.dp)).background(accent)
-        )
-        Row(Modifier.fillMaxSize()) {
-            variants.forEachIndexed { i, v ->
-                val on = i == selIdx
-                val content by animateColorAsState(
-                    if (on) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-                    label = "tier_text"
-                )
-                Box(
-                    Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = enabled) { onSelect(v.model.id) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val level = tierRank(v.tierLabel).takeIf { it in 1..3 }
-                        if (level != null) {
-                            TierBars(level, content)
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            // tierLabel stays English (tierRank reads it); only the shown name is translated
-                            when (level) {
-                                1 -> L.models.modelSelectorBottom.low
-                                2 -> L.models.modelSelectorBottom.medium
-                                3 -> L.models.modelSelectorBottom.high
-                                else -> v.tierLabel.ifBlank { v.model.displayName }
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
-                            color = content,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** Three small bars, [level] of them lit: how much the tier thinks. */
-@Composable
-private fun TierBars(level: Int, color: Color) {
-    Row(horizontalArrangement = Arrangement.spacedBy(1.5.dp), verticalAlignment = Alignment.Bottom) {
-        for (i in 1..3) {
-            Box(
-                Modifier.width(3.dp).height((3 + i * 3).dp).clip(RoundedCornerShape(1.dp))
-                    .background(if (i <= level) color else color.copy(alpha = 0.28f))
-            )
         }
     }
 }
@@ -386,6 +317,21 @@ private fun tierRank(label: String): Int = when (label.lowercase()) {
     "high" -> 3
     else -> 4
 }
+
+/** A level's name as shown: the hub's own ("Extra High"), else the translated Low / Medium / High. */
+private fun levelName(v: ModelVariant): String = when {
+    v.model.levelKey.isNotBlank() -> v.tierLabel.ifBlank { v.model.levelKey }
+    tierRank(v.tierLabel) == 1 -> L.models.modelSelectorBottom.low
+    tierRank(v.tierLabel) == 2 -> L.models.modelSelectorBottom.medium
+    tierRank(v.tierLabel) == 3 -> L.models.modelSelectorBottom.high
+    else -> v.tierLabel.ifBlank { v.model.displayName }
+}
+
+/** The variant with the chat's current thinking [level] (its id, "high", or its name), if the model has it. */
+private fun variantWithLevel(variants: List<ModelVariant>, level: String): ModelVariant? =
+    level.takeIf { it.isNotBlank() }?.let { l ->
+        variants.firstOrNull { it.model.levelKey.equals(l, ignoreCase = true) } ?: variants.firstOrNull { it.tierLabel.equals(l, ignoreCase = true) }
+    }
 
 /** Tapping a card (not a tier) picks the server's default tier, else Medium, else the first. */
 private fun defaultVariant(variants: List<ModelVariant>): ModelVariant =

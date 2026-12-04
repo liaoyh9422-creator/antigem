@@ -32,6 +32,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +51,9 @@ import ai.antigem.data.notes.NoteKind
 import ai.antigem.data.notes.NotesRepository
 import ai.antigem.data.notes.TodoItem
 import ai.antigem.theme.ClaudeTerracotta
+import ai.antigem.theme.chatPartBackground
+import ai.antigem.theme.pageWallpaper
+import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
 
@@ -115,8 +122,9 @@ fun NotesScreen(
     BackHandler(enabled = isVisible && openId != null) { closeEditor() }
 
     Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+        // the chat's wallpaper behind the page (Settings → Chat wallpaper); its background then lets it show through
+        modifier = modifier.fillMaxSize().pageWallpaper(),
+        containerColor = chatPartBackground(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbar, Modifier.navigationBarsPadding().imePadding()) }
     ) { padding ->
@@ -173,7 +181,9 @@ private fun NotesList(
     val others = shown.filterNot { it.pinned }
 
     Column(Modifier.fillMaxSize()) {
-        Surface(color = MaterialTheme.colorScheme.background, shadowElevation = 1.dp) {
+        // see-through over a wallpaper (no shadow then: it would show through as a grey band)
+        val barColor = chatPartBackground()
+        Surface(color = barColor, shadowElevation = if (barColor == Color.Transparent) 0.dp else 1.dp) {
             Column(Modifier.fillMaxWidth().statusBarsPadding()) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
@@ -194,7 +204,7 @@ private fun NotesList(
                         )
                         if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Outlined.Close, contentDescription = L.notes.screen.clearSearch) }
                     } else {
-                        Text(L.common.notes, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                        Text(L.common.notes, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 4.dp).semantics { heading() })
                         IconButton(onClick = { searching = true }) { Icon(Icons.Outlined.Search, contentDescription = L.common.search) }
                     }
                 }
@@ -278,7 +288,7 @@ private fun SectionHeader(label: String) {
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.8.sp,
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp).semantics { heading() }
     )
 }
 
@@ -308,7 +318,7 @@ private fun NoteCard(note: Note, onClick: () -> Unit) {
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -332,7 +342,7 @@ private fun NoteCard(note: Note, onClick: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             if (item.done) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
-                            null,
+                            if (item.done) L.common.done else null,
                             tint = if (item.done) ClaudeTerracotta else muted,
                             modifier = Modifier.size(16.dp)
                         )
@@ -358,7 +368,8 @@ private fun NoteCard(note: Note, onClick: () -> Unit) {
                     Text(
                         "${note.doneCount}/${note.items.size} done",
                         fontSize = 11.sp,
-                        color = if (note.doneCount == note.items.size) ClaudeTerracotta else muted.copy(alpha = 0.5f)
+                        color = if (note.doneCount == note.items.size) ClaudeTerracotta else muted.copy(alpha = 0.5f),
+                        modifier = Modifier.semantics { contentDescription = L.notes.screen.donecountOfItemscountDone(note.doneCount, note.items.size) }
                     )
                 }
             }
@@ -382,7 +393,7 @@ private fun NoteEditor(note: Note, onBack: () -> Unit, onDelete: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Surface(color = MaterialTheme.colorScheme.background) {
+        Surface(color = chatPartBackground()) {
             Row(
                 Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -499,7 +510,7 @@ private fun NoteEditor(note: Note, onBack: () -> Unit, onDelete: () -> Unit) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable { insertItem(note.items.size) }
+                        .clickable(role = Role.Button) { insertItem(note.items.size) }
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -540,7 +551,9 @@ private fun TodoRow(
             onCheckedChange = { checked ->
                 NotesRepository.update(noteId) { n -> n.copy(items = n.items.map { if (it.id == item.id) it.copy(done = checked) else it }) }
             },
-            colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta)
+            colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta),
+            // TalkBack: which item this box checks off
+            modifier = Modifier.semantics { contentDescription = item.text.ifBlank { L.notes.screen.listItem } }
         )
         SyncedField(
             key = item.id,

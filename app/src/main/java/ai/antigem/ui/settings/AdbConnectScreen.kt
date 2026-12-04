@@ -1,6 +1,8 @@
 package ai.antigem.ui.settings
 
 import ai.antigem.ui.components.bouncyVerticalScroll
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
@@ -256,29 +258,30 @@ private fun AdbSection(cardBg: Color, cardBorder: BorderStroke) {
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(state.autoReconnect, AdbConnectManager::setAutoReconnect)) {
                 Column(Modifier.weight(1f)) {
                     Text(L.settings.adbConnect.reconnectAutomatically, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                     Hint(L.settings.adbConnect.whenWirelessDebuggingTurnsOnAgain)
                 }
                 Spacer(Modifier.width(8.dp))
-                Switch(checked = state.autoReconnect, onCheckedChange = AdbConnectManager::setAutoReconnect)
+                Switch(checked = state.autoReconnect, onCheckedChange = AdbConnectManager::setAutoReconnect, modifier = Modifier.mergedIntoRow())
             }
             if (AdbConnectManager.isWirelessDebuggingSupported()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(state.autoWireless && state.secureSettings, { AdbConnectManager.setAutoWireless(it) }, enabled = !state.grantingSecureSettings)) {
                     Column(Modifier.weight(1f)) {
                         Text(L.settings.adbConnect.turnWirelessDebuggingOnByItself, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                         Hint(L.settings.adbConnect.afterARebootOrWhenWi)
                     }
                     Spacer(Modifier.width(8.dp))
                     if (state.grantingSecureSettings) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    else Switch(checked = state.autoWireless && state.secureSettings, onCheckedChange = { AdbConnectManager.setAutoWireless(it) })
+                    else Switch(checked = state.autoWireless && state.secureSettings, onCheckedChange = { AdbConnectManager.setAutoWireless(it) }, modifier = Modifier.mergedIntoRow())
                 }
                 if (state.autoWireless && !state.secureSettings) {
                     Text(L.settings.adbConnect.thePermissionIsGoneItIs,
                         fontSize = 12.sp, color = Amber)
                 }
+                if (state.autoWireless && state.secureSettings) WirelessIdleOffChoice(state.wirelessIdleOffMin)
             }
             if (state.devices.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
@@ -320,6 +323,7 @@ private fun ShizukuSection(cardBg: Color, cardBorder: BorderStroke) {
     }
     val (icon, tint, title, subtitle) = when {
         !status.installed -> Quad(Icons.Outlined.Download, Amber, L.settings.adbConnect.shizukuNotInstalled, L.settings.adbConnect.installItBelowToGetStarted)
+        status.appOff -> Quad(Icons.Outlined.PowerSettingsNew, Amber, L.settings.adbConnect.shizukuAppOff, L.settings.adbConnect.shizukuAppOffHint)
         !status.running -> Quad(Icons.Outlined.PowerSettingsNew, Amber, L.settings.adbConnect.shizukuNotRunning, L.settings.adbConnect.startItInTheShizukuApp)
         status.tooOld -> Quad(Icons.Outlined.ErrorOutline, MaterialTheme.colorScheme.error, L.settings.adbConnect.shizukuTooOld, L.settings.adbConnect.updateShizukuV11OrNewer)
         !status.granted -> Quad(Icons.Outlined.Lock, Amber, L.settings.adbConnect.permissionNeeded, L.settings.adbConnect.allowAntigemBelow)
@@ -335,7 +339,9 @@ private fun ShizukuSection(cardBg: Color, cardBorder: BorderStroke) {
     }
     StepCard(2, L.settings.adbConnect.startShizuku, if (status.running) L.common.running else null, cardBg, cardBorder) {
         Hint(L.settings.adbConnect.inTheShizukuAppStartIt)
-        if (status.installed && !status.running) OutlinedButton(onClick = { ShizukuShell.openShizuku(context) }) { Text(L.settings.adbConnect.openShizuku) }
+        if (status.installed && !status.running) OutlinedButton(onClick = { ShizukuShell.openShizuku(context) }) {
+            Text(if (status.appOff) L.settings.adbConnect.openShizukuAppInfo else L.settings.adbConnect.openShizuku)
+        }
     }
     StepCard(3, L.settings.adbConnect.allowAntigem, if (status.granted) L.common.allowed else null, cardBg, cardBorder) {
         Hint(L.settings.adbConnect.shizukuAsksYouOnceWhetherAntigem)
@@ -622,5 +628,24 @@ internal fun LogBox(lines: List<String>) {
             .background(ai.antigem.theme.AppColors.terminalBg).verticalScroll(scroll).padding(10.dp)
     ) {
         Text(lines.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = ai.antigem.theme.AppColors.editorText, lineHeight = 14.sp)
+    }
+}
+
+/** Under "Turn Wireless debugging on by itself": how long Wireless debugging AntiGem switched on may go unused (Off: it stays on). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WirelessIdleOffChoice(minutes: Int) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(L.settings.adbConnect.turnItOffWhenUnused, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+        Hint(L.settings.adbConnect.turnItOffWhenUnusedHint)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AdbConnectManager.WIRELESS_IDLE_OFF_CHOICES.forEach { m ->
+                FilterChip(
+                    selected = m == minutes,
+                    onClick = { AdbConnectManager.setWirelessIdleOff(m) },
+                    label = { Text(if (m == 0) L.common.off else L.settings.adbConnect.idleMinutes(m), fontSize = 12.5.sp) }
+                )
+            }
+        }
     }
 }

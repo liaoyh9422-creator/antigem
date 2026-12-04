@@ -185,8 +185,8 @@ fun CloudPreviewDialog(conversationId: String, suggestedPorts: List<Int>, initia
                     Text(L.common.preview, fontSize = 16.sp, modifier = Modifier.weight(1f))
                     // the same page in the system browser (served on this phone through the hub)
                     IconButton(onClick = {
-                        val p = path.trim().ifBlank { "/" }.removePrefix("/")
-                        uriHandler.openUri(ai.antigem.data.agent.agy.CloudPreviewServer.urlFor(conversationId, port) + p)
+                        val p = path.trim().ifBlank { "/" }
+                        uriHandler.openUri(ai.antigem.data.agent.agy.CloudPreviewServer.urlFor(conversationId, port, p))
                     }) { Icon(Icons.Outlined.OpenInBrowser, L.cloud.preview.openInBrowser) }
                     IconButton(onClick = { reloadKey++; open() }) { Icon(Icons.Outlined.Refresh, L.common.reload) }
                 }
@@ -317,5 +317,12 @@ private class SandboxClient(private val conversationId: String, private val onLo
     private fun reason(code: Int) = when (code) {
         200 -> "OK"; 201 -> L.cloud.preview.created; 204 -> L.cloud.preview.noContent; 304 -> L.cloud.preview.notModified; 400 -> L.cloud.preview.badRequest; 401 -> L.cloud.preview.unauthorized
         403 -> L.cloud.preview.forbidden; 404 -> L.cloud.preview.notFound; 500 -> L.cloud.preview.internalServerError; 502 -> L.cloud.preview.badGateway; else -> L.cloud.preview.status
+    }
+
+    // all of the app's WebViews share one renderer: a death left unhandled makes Chromium kill the whole app. The view
+    // is dropped (opening the preview again builds a new one)
+    override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+        ai.antigem.ui.components.ChatWebViewCache.onRendererGone(view)
+        return true
     }
 }

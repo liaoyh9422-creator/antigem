@@ -1,9 +1,7 @@
 package ai.antigem.ui.components
 
+import ai.antigem.data.clipboard.SafeClipboard
 import android.annotation.SuppressLint
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.ImageView
@@ -18,6 +16,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.horizontalScroll
 import ai.antigem.theme.isAppInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -57,6 +58,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.CollectionItemInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.collectionInfo
+import androidx.compose.ui.semantics.collectionItemInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.Image
@@ -150,8 +161,20 @@ sealed class MarkdownBlock {
     /** smiles / functionplot / jsxgraph / matter / tikz: drawn from the STEM bundle (Settings → STEM & diagrams). */
     @androidx.compose.runtime.Immutable
     data class Stem(val kind: StemKind, val code: String) : MarkdownBlock()
+    /**
+     * An ```html_app block. [entry]: its file name (```html_app:index.html) when it is a site of several files, which
+     * are then in [files] (path → text, the entry first). [sitePath]: the block only names an .html file on disk.
+     * [complete]: its closing fence (and every file's) arrived; until then the card waits instead of reloading per token.
+     */
     @androidx.compose.runtime.Immutable
-    data class InteractiveUi(val htmlCode: String, val title: String = L.components.markdown.interactiveApp) : MarkdownBlock()
+    data class InteractiveUi(
+        val htmlCode: String,
+        val title: String = L.components.markdown.interactiveApp,
+        val entry: String = "",
+        val files: Map<String, String> = emptyMap(),
+        val sitePath: String = "",
+        val complete: Boolean = true
+    ) : MarkdownBlock()
     /** An ```antigem-memory block (Agent memory): shown as a chip; [complete] once its closing fence arrived. */
     @androidx.compose.runtime.Immutable
     data class MemoryChip(val body: String, val complete: Boolean) : MarkdownBlock()
@@ -173,6 +196,20 @@ sealed class MarkdownBlock {
     @androidx.compose.runtime.Immutable
     object HorizontalRule : MarkdownBlock()
 }
+
+/**
+ * Plain text blocks, whose text may join the selection container around a reply. Every other block (tool cards, media,
+ * diagrams, web views) keeps its own gestures and is drawn outside it: a dialog such a block opens would otherwise join
+ * the container in the main window, and a double-tap on the dialog's text crashed ("layouts are not part of the same
+ * hierarchy"). Code and details blocks have selection containers of their own.
+ */
+val MarkdownBlock.isSelectableText: Boolean
+    get() = when (this) {
+        is MarkdownBlock.Paragraph, is MarkdownBlock.Header, is MarkdownBlock.Bullet,
+        is MarkdownBlock.Numbered, is MarkdownBlock.Task, is MarkdownBlock.Blockquote,
+        is MarkdownBlock.Alert, is MarkdownBlock.Table -> true
+        else -> false
+    }
 
 @Composable
 fun MarkdownBlockView(
@@ -208,7 +245,15 @@ fun MarkdownBlockView(
             AgentErrorCard(error = block, modifier = modifier)
         }
         is MarkdownBlock.InteractiveUi -> {
-            InteractiveUiView(htmlCode = block.htmlCode, title = block.title, modifier = modifier)
+            InteractiveUiView(
+                htmlCode = block.htmlCode,
+                title = block.title,
+                files = block.files,
+                entry = block.entry,
+                sitePath = block.sitePath,
+                complete = block.complete,
+                modifier = modifier
+            )
         }
         is MarkdownBlock.Math -> {
             NativeMathView(latex = block.latex, isDisplay = block.isDisplay, modifier = modifier)
@@ -256,7 +301,8 @@ fun MarkdownBlockView(
                     fontWeight = FontWeight.Bold,
                     color = if (block.level <= 3) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
                 ),
-                modifier = modifier.padding(top = topPad, bottom = bottomPad)
+                // TalkBack can jump from heading to heading
+                modifier = modifier.padding(top = topPad, bottom = bottomPad).semantics { heading() }
             )
         }
         is MarkdownBlock.Bullet -> {
@@ -279,7 +325,9 @@ fun MarkdownBlockView(
                             alignment = LineHeightStyle.Alignment.Center,
                             trim = LineHeightStyle.Trim.None
                         )
-                    )
+                    ),
+                    // the marker is no stop of its own for TalkBack ("bullet"); the item's text is
+                    modifier = Modifier.clearAndSetSemantics { }
                 )
                 FormattedInlineText(
                     text = block.text,
@@ -291,7 +339,9 @@ fun MarkdownBlockView(
             Row(
                 modifier = modifier
                     .fillMaxWidth()
-                    .padding(vertical = 2.dp, horizontal = 2.dp),
+                    .padding(vertical = 2.dp, horizontal = 2.dp)
+                    // one TalkBack stop: the number with the item's text
+                    .semantics(mergeDescendants = true) {},
                 verticalAlignment = Alignment.Top
             ) {
                 Text(
@@ -318,7 +368,9 @@ fun MarkdownBlockView(
             Row(
                 modifier = modifier
                     .fillMaxWidth()
-                    .padding(vertical = 2.dp, horizontal = 2.dp),
+                    .padding(vertical = 2.dp, horizontal = 2.dp)
+                    // one TalkBack stop: done / not done with the item's text
+                    .semantics(mergeDescendants = true) {},
                 verticalAlignment = Alignment.Top
             ) {
                 Icon(
@@ -462,7 +514,8 @@ fun MarkdownAlertView(
                 ) {
                     Icon(
                         imageVector = style.icon,
-                        contentDescription = displayTitle,
+                        // the title next to it says it (it was read twice)
+                        contentDescription = null,
                         tint = style.accentColor,
                         modifier = Modifier.size(16.dp)
                     )
@@ -472,7 +525,8 @@ fun MarkdownAlertView(
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         color = style.accentColor,
-                        letterSpacing = 0.3.sp
+                        letterSpacing = 0.3.sp,
+                        modifier = Modifier.semantics { heading() }
                     )
                 }
 
@@ -518,19 +572,24 @@ fun MarkdownContent(
 
     Column(modifier = modifier.fillMaxWidth()) {
         blocks.forEach { block ->
-            MarkdownBlockView(
-                block = block,
-                onApproveTool = onApproveTool,
-                onRejectTool = onRejectTool,
-                onTerminateTool = onTerminateTool,
-                onSubmitChoices = onSubmitChoices,
-                onSkipChoices = onSkipChoices
-            )
+            val blockView: @Composable () -> Unit = {
+                MarkdownBlockView(
+                    block = block,
+                    onApproveTool = onApproveTool,
+                    onRejectTool = onRejectTool,
+                    onTerminateTool = onTerminateTool,
+                    onSubmitChoices = onSubmitChoices,
+                    onSkipChoices = onSkipChoices
+                )
+            }
+            // only text blocks join a selection container around this content (see isSelectableText)
+            if (block.isSelectableText) blockView() else DisableSelection { blockView() }
         }
     }
 }
 
-private val mathDrawableCache = android.util.LruCache<Int, JLatexMathDrawable>(150)
+/** Built formulas by exact LaTeX, colour and size (a hash key could hand one formula's drawing to another). */
+private val mathDrawableCache = android.util.LruCache<String, JLatexMathDrawable>(150)
 
 /**
  * 100% Native Android Canvas JLaTeXMath Renderer:
@@ -562,10 +621,12 @@ fun NativeMathView(
     }
     val isChem = texLatex != cleanLatex
 
-    val cacheKey = texLatex.hashCode() * 31 + textColor * 7 + textSizePx.toInt()
+    val cacheKey = remember(texLatex, textColor, textSizePx) { "$textColor|${textSizePx.toInt()}|$texLatex" }
     val jLatexDrawable = remember(texLatex, textColor, textSizePx, isDark) {
         mathDrawableCache.get(cacheKey) ?: run {
-            val built = try {
+            // Throwable, not Exception: a recursive \newcommand overflows the stack (StackOverflowError is an Error);
+            // the formula then shows as text instead of crashing the app each time the chat opens
+            val built = if (latexTooHeavy(texLatex)) null else try {
                 // First attempt: Colorized LaTeX formula with syntax highlighting (chemistry stays one colour)
                 val colorizedLatex = if (isChem) texLatex else colorizeLatexEquation(texLatex, isDark)
                 JLatexMathDrawable.builder(colorizedLatex)
@@ -573,7 +634,7 @@ fun NativeMathView(
                     .color(textColor)
                     .background(android.graphics.Color.TRANSPARENT)
                     .build()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 try {
                     // Fallback: Standard monochrome native LaTeX
                     JLatexMathDrawable.builder(texLatex)
@@ -581,7 +642,7 @@ fun NativeMathView(
                         .color(textColor)
                         .background(android.graphics.Color.TRANSPARENT)
                         .build()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     null
                 }
             }
@@ -617,7 +678,9 @@ fun NativeMathView(
                     },
                     update = { view ->
                         view.setImageDrawable(jLatexDrawable)
-                    }
+                    },
+                    // the formula is a picture: TalkBack reads its LaTeX source
+                    modifier = Modifier.semantics { contentDescription = cleanLatex }
                 )
             } else {
                 // High-performance typographic fallback if LaTeX formula syntax contains custom non-standard commands
@@ -657,11 +720,10 @@ fun MermaidDiagramView(
         }
     }
 
+    // the diagram source as a JS string literal: it goes into the page as text (textContent), never as HTML, so a
+    // block with </div><script>… in it can't run anything. "<" is escaped too, so no "</script>" ends the script early.
     val safeCode = remember(code) {
-        code.trim()
-            .replace("\\", "\\\\")
-            .replace("`", "\\`")
-            .replace("$", "\\$")
+        org.json.JSONObject.quote(code.trim()).replace("<", "\\u003c")
     }
 
     val mermaidTheme = if (isDark) "dark" else "default"
@@ -704,18 +766,18 @@ fun MermaidDiagramView(
             </style>
         </head>
         <body>
-            <div class="mermaid">
-                $safeCode
-            </div>
+            <div class="mermaid" id="diagram"></div>
             <script>
+                var source = $safeCode;
+                document.getElementById('diagram').textContent = source;
                 try {
                     mermaid.initialize({
                         startOnLoad: true,
                         theme: '$mermaidTheme',
-                        securityLevel: 'loose'
+                        securityLevel: 'strict'
                     });
                 } catch (e) {
-                    document.body.innerText = '$safeCode';
+                    document.body.textContent = source;
                 }
             </script>
         </body>
@@ -763,12 +825,13 @@ fun MermaidDiagramView(
                         .clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .padding(2.dp)
+                        .selectableGroup()
                 ) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (selectedTab == 0) ClaudeTerracotta else Color.Transparent)
-                            .clickable { selectedTab = 0 }
+                            .selectable(selected = selectedTab == 0, role = Role.Tab) { selectedTab = 0 }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
@@ -783,7 +846,7 @@ fun MermaidDiagramView(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (selectedTab == 1) ClaudeTerracotta else Color.Transparent)
-                            .clickable { selectedTab = 1 }
+                            .selectable(selected = selectedTab == 1, role = Role.Tab) { selectedTab = 1 }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
@@ -799,11 +862,10 @@ fun MermaidDiagramView(
 
                 IconButton(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("Mermaid Diagram", code)
-                        clipboard.setPrimaryClip(clip)
-                        isCopied = true
-                        Toast.makeText(context, L.components.markdown.diagramCodeCopied, Toast.LENGTH_SHORT).show()
+                        if (SafeClipboard.copy(context, "Mermaid Diagram", code)) {
+                            isCopied = true
+                            Toast.makeText(context, L.components.markdown.diagramCodeCopied, Toast.LENGTH_SHORT).show()
+                        }
                     },
                     modifier = Modifier.size(28.dp)
                 ) {
@@ -832,7 +894,7 @@ fun MermaidDiagramView(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.OpenInFull,
-                        contentDescription = L.common.expand,
+                        contentDescription = L.components.codeBlock.fullscreen,
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                         modifier = Modifier.size(15.dp)
                     )
@@ -869,7 +931,7 @@ fun MermaidDiagramView(
                                 settings.useWideViewPort = true
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
-                                webViewClient = ai.antigem.data.render.RenderBundle.webViewClient(allowNetwork = true)
+                                webViewClient = ai.antigem.data.render.RenderBundle.webViewClient(allowNetwork = true, navigate = false)
                                 tag = htmlContent
                                 loadDataWithBaseURL("https://cdn.jsdelivr.net", htmlContent, "text/html", "UTF-8", null)
                             }
@@ -969,12 +1031,13 @@ fun MermaidFullscreenDialog(
                             .clip(RoundedCornerShape(16.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .padding(2.dp)
+                            .selectableGroup()
                     ) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (selectedTab == 0) ClaudeTerracotta else Color.Transparent)
-                                .clickable { selectedTab = 0 }
+                                .selectable(selected = selectedTab == 0, role = Role.Tab) { selectedTab = 0 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
@@ -989,7 +1052,7 @@ fun MermaidFullscreenDialog(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (selectedTab == 1) ClaudeTerracotta else Color.Transparent)
-                                .clickable { selectedTab = 1 }
+                                .selectable(selected = selectedTab == 1, role = Role.Tab) { selectedTab = 1 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
@@ -1049,11 +1112,10 @@ fun MermaidFullscreenDialog(
                     // Copy Button
                     IconButton(
                         onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = ClipData.newPlainText("Mermaid Diagram", code)
-                            clipboard.setPrimaryClip(clip)
-                            isCopied = true
-                            Toast.makeText(context, L.components.markdown.diagramCodeCopied, Toast.LENGTH_SHORT).show()
+                            if (SafeClipboard.copy(context, "Mermaid Diagram", code)) {
+                                isCopied = true
+                                Toast.makeText(context, L.components.markdown.diagramCodeCopied, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         modifier = Modifier.size(36.dp)
                     ) {
@@ -1102,7 +1164,7 @@ fun MermaidFullscreenDialog(
                                     settings.setSupportZoom(true)
                                     settings.builtInZoomControls = true
                                     settings.displayZoomControls = false
-                                    webViewClient = ai.antigem.data.render.RenderBundle.webViewClient(allowNetwork = true)
+                                    webViewClient = ai.antigem.data.render.RenderBundle.webViewClient(allowNetwork = true, navigate = false)
                                     webViewRef = this
                                     loadDataWithBaseURL("https://cdn.jsdelivr.net", htmlContent, "text/html", "UTF-8", null)
                                 }
@@ -1315,13 +1377,16 @@ fun MarkdownDetailsView(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { isExpanded = !isExpanded }
+                    // TalkBack: "Expanded" / "Collapsed", and "double-tap to expand / collapse"
+                    .semantics { stateDescription = if (isExpanded) L.components.a11y.expanded else L.components.a11y.collapsed }
+                    .clickable(onClickLabel = if (isExpanded) L.common.collapse else L.common.expand) { isExpanded = !isExpanded }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Default.ExpandMore,
-                    contentDescription = if (isExpanded) L.common.collapse else L.common.expand,
+                    // the row says Expanded / Collapsed
+                    contentDescription = null,
                     tint = ClaudeTerracotta,
                     modifier = Modifier
                         .size(20.dp)
@@ -1438,7 +1503,6 @@ fun AgentErrorCard(
 
                 IconButton(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val copyText = buildString {
                             appendLine(L.components.markdown.errorTitle(error.title))
                             if (error.userMessage.isNotBlank()) appendLine(L.components.markdown.messageUsermessage(error.userMessage))
@@ -1448,9 +1512,7 @@ fun AgentErrorCard(
                             if (error.fullError.isNotBlank()) appendLine(L.components.markdown.fullTraceFullerror(error.fullError))
                             if (error.rawJson.isNotBlank()) appendLine(L.components.markdown.rawJsonRawjson(error.rawJson))
                         }.trim()
-                        val clip = ClipData.newPlainText("Error Details", copyText)
-                        clipboard.setPrimaryClip(clip)
-                        Toast.makeText(context, L.components.markdown.errorDetailsCopiedToClipboard, Toast.LENGTH_SHORT).show()
+                        if (SafeClipboard.copy(context, "Error Details", copyText)) Toast.makeText(context, L.components.markdown.errorDetailsCopiedToClipboard, Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier.size(24.dp)
                 ) {
@@ -1502,6 +1564,8 @@ fun AgentErrorCard(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
+                        // TalkBack: "Expanded" / "Collapsed"
+                        .semantics { stateDescription = if (isExpanded) L.components.a11y.expanded else L.components.a11y.collapsed }
                         .clickable { isExpanded = !isExpanded }
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1509,7 +1573,8 @@ fun AgentErrorCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.ExpandMore,
-                        contentDescription = if (isExpanded) L.common.collapse else L.common.expand,
+                        // the text next to it says View / Hide error details
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                         modifier = Modifier
                             .size(16.dp)
@@ -1600,7 +1665,7 @@ fun MarkdownImageView(
                     BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
                     RoundedCornerShape(12.dp)
                 )
-                .clickable {
+                .clickable(onClickLabel = L.components.a11y.viewImage, role = Role.Image) {
                     showFullDialog = true
                 },
             shape = RoundedCornerShape(12.dp),
@@ -1628,7 +1693,8 @@ fun MarkdownImageView(
                             }
                         )
                         .build(),
-                    contentDescription = image.alt,
+                    // never an unlabeled image for TalkBack
+                    contentDescription = image.alt.ifBlank { L.components.a11y.image },
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1670,7 +1736,9 @@ fun MarkdownImageView(
                 fontSize = 11.5.sp,
                 fontStyle = FontStyle.Italic,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                // the image above already reads its alt text
+                modifier = Modifier.clearAndSetSemantics { }
             )
         }
     }
@@ -1907,7 +1975,7 @@ fun YouTubeVideoView(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
-                            .clickable { onStartPlay() }
+                            .clickable(onClickLabel = L.components.markdown.playVideo) { onStartPlay() }
                     )
 
                     // Soft dark gradient overlay
@@ -1922,6 +1990,9 @@ fun YouTubeVideoView(
                                     )
                                 )
                             )
+                            // touch only: for TalkBack it was an unlabeled button over the thumbnail (before the
+                            // clickable, so its semantics are cleared too)
+                            .clearAndSetSemantics { }
                             .clickable { onStartPlay() }
                     )
 
@@ -2003,6 +2074,8 @@ fun MarkdownTableView(
     val t0 = System.nanoTime()
     val isDark = isAppInDarkTheme()
     val density = LocalDensity.current
+    // table semantics (row / column for each cell) only while TalkBack is on: no extra nodes per cell otherwise
+    val talkBackOn = rememberTalkBackOn()
 
     val numCols = maxOf(
         table.headers.size,
@@ -2105,6 +2178,11 @@ fun MarkdownTableView(
                 modifier = Modifier
                     .horizontalScroll(rememberScrollState())
                     .width(tableTotalWidth)
+                    .then(
+                        if (talkBackOn) Modifier.semantics {
+                            collectionInfo = CollectionInfo(rowCount = cachedRows.size + 1, columnCount = numCols)
+                        } else Modifier
+                    )
             ) {
                 // Table Header Row
                 Row(
@@ -2141,7 +2219,12 @@ fun MarkdownTableView(
                             Text(
                                 text = headerResult.annotatedString,
                                 inlineContent = headerResult.inlineContent,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().then(
+                                    if (talkBackOn) Modifier.semantics {
+                                        heading()
+                                        collectionItemInfo = CollectionItemInfo(rowIndex = 0, rowSpan = 1, columnIndex = colIdx, columnSpan = 1)
+                                    } else Modifier
+                                ),
                                 style = TextStyle(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
@@ -2194,7 +2277,11 @@ fun MarkdownTableView(
                                 Text(
                                     text = cellResult.annotatedString,
                                     inlineContent = cellResult.inlineContent,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().then(
+                                        if (talkBackOn) Modifier.semantics {
+                                            collectionItemInfo = CollectionItemInfo(rowIndex = rowIdx + 1, rowSpan = 1, columnIndex = colIdx, columnSpan = 1)
+                                        } else Modifier
+                                    ),
                                     style = TextStyle(
                                         fontSize = 13.sp,
                                         lineHeight = 19.sp,
@@ -2272,7 +2359,7 @@ private val INLINE_MARKDOWN_PATTERN: Pattern = Pattern.compile(
     "(conversation://[a-zA-Z0-9_./\\-#]+)|" +                                         // 8: Bare conversation link
     "(`([^`\\n]+)`)|" +                                                               // 9: Inline code `code`
     "(<code>(.*?)</code>)|" +                                                         // 11: HTML code <code>code</code>
-    "([$]{1,2}([^$\\n]+)[$]{1,2})|" +                                                 // 13: Inline Math $formula$
+    "((?:[$]{2}|[$](?!\\s))([^$\\n]+)(?:[$]{2}|(?<!\\s)[$](?!\\d)))|" +                                                 // 13: Inline Math $formula$
     "(\\\\\\((.*?)\\\\\\))|" +                                                        // 15: Inline Math \(formula\)
     "(\\*{3}(.+?)\\*{3})|" +                                                          // 17: Bold-Italic ***text***
     "(___([^_\\n]+)___)|" +                                                           // 19: Bold-Italic ___text___
@@ -2294,7 +2381,25 @@ private val INLINE_MARKDOWN_PATTERN: Pattern = Pattern.compile(
 )
 
 object MarkdownTextCache {
-    private val cache = android.util.LruCache<Int, FormattedInlineResult>(600)
+    /** Room for formatted text, in estimated bytes: thousands of normal paragraphs, few giant ones. */
+    private const val MAX_BYTES = 8 * 1024 * 1024
+
+    /** The exact text and style flags (not a hash: two texts whose hashes collide never share a result). */
+    private data class Key(val text: String, val isDark: Boolean, val isStrikethrough: Boolean)
+
+    private val cache = object : android.util.LruCache<Key, FormattedInlineResult>(MAX_BYTES) {
+        override fun sizeOf(key: Key, value: FormattedInlineResult): Int {
+            val str = value.annotatedString
+            val chars = key.text.length.toLong() + str.length
+            val spans = str.spanStyles.size.toLong() + str.paragraphStyles.size + value.inlineContent.size * 4
+            return (chars * 2 + spans * 48 + 64).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+    }
+
+    /** Drops part of the cache (Android is short of memory): [fraction] of the room is kept. */
+    fun trim(fraction: Float) {
+        cache.trimToSize((MAX_BYTES * fraction).toInt())
+    }
 
     fun prewarm(text: String, isDark: Boolean = true) {
         getOrCompute(text, isStrikethrough = false, isDark = isDark, density = null, fileLinkHandler = null)
@@ -2321,7 +2426,7 @@ object MarkdownTextCache {
             return FormattedInlineResult(str, emptyMap())
         }
 
-        val cacheKey = text.hashCode() * 31 + (if (isDark) 1 else 0) * 7 + (if (isStrikethrough) 2 else 0)
+        val cacheKey = Key(text, isDark, isStrikethrough)
         return cache.get(cacheKey) ?: run {
             val res = buildRichAnnotatedString(text, isStrikethrough, isDark, density, fileLinkHandler)
             cache.put(cacheKey, res)
@@ -2461,10 +2566,15 @@ private fun buildRichAnnotatedString(
             } else if (isFile) {
                 val cleanPath = linkUrl.removePrefix("file://").substringBefore("#")
                 val fileName = java.io.File(cleanPath).name.ifBlank { cleanPath }
+                // the AI picks the title: the real place is always shown next to a title that isn't the file's name, so
+                // a link called "report.pdf" can't hide that it opens ~/.ssh/id_ed25519
+                val shortPath = cleanPath.trimEnd('/').split('/').filter { it.isNotEmpty() }.takeLast(2).joinToString("/").ifBlank { cleanPath }
                 val displayLabel = if (linkTitle.isBlank() || linkTitle.startsWith("file://", ignoreCase = true) || linkTitle.startsWith("/")) {
                     fileName
-                } else {
+                } else if (linkTitle == fileName) {
                     linkTitle
+                } else {
+                    "$linkTitle · $shortPath"
                 }
 
                 builder.pushLink(
@@ -2677,20 +2787,21 @@ private fun buildRichAnnotatedString(
             val texMath = if (ai.antigem.data.render.RenderBundle.isActive(ai.antigem.data.render.RenderComponent.CHEM))
                 ai.antigem.data.render.ChemNotation.expand(mathContent) else mathContent
             val colorizedMath = if (texMath != mathContent) texMath else colorizeLatexEquation(mathContent, isDark)
-            val drawable = try {
+            // Throwable: a recursive \newcommand overflows the stack (an Error), see above
+            val drawable = if (latexTooHeavy(texMath)) null else try {
                 JLatexMathDrawable.builder(colorizedMath)
                     .textSize(textSizePx)
                     .color(baseColor)
                     .background(android.graphics.Color.TRANSPARENT)
                     .build()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 try {
                     JLatexMathDrawable.builder(texMath)
                         .textSize(textSizePx)
                         .color(baseColor)
                         .background(android.graphics.Color.TRANSPARENT)
                         .build()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     null
                 }
             }
@@ -2886,6 +2997,146 @@ private fun parseErrorPayloadToBlock(raw: String): MarkdownBlock.AgentError {
     )
 }
 
+private val DETAILS_OPEN_TAG = Regex("^\\s*<details(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+private val DETAILS_TAG = Regex("<(/?)details(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+private val DETAILS_OPEN_ATTR = Regex("(^|\\s)open(\\s|=|$)", RegexOption.IGNORE_CASE)
+private val SUMMARY_BLOCK = Regex("^<summary(?:\\s[^>]*)?>([\\s\\S]*?)</summary>", RegexOption.IGNORE_CASE)
+private val SUMMARY_LINE = Regex("^<summary(?:\\s[^>]*)?>(.*)", RegexOption.IGNORE_CASE)
+private val INLINE_HTML_TAG = Regex("</?[a-zA-Z][^>]*>")
+
+private val FOOTNOTE_DEF = Regex("^\\[\\^([^\\]\\s]+)\\]:\\s?(.*)$")
+private val FOOTNOTE_REF = Regex("\\[\\^([^\\]\\s]+)\\](?!:)")
+private const val SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+
+/**
+ * Markdown footnotes: each `[^label]: text` definition (with its indented continuation lines) leaves the text, each
+ * `[^label]` reference becomes a superscript number (in order of first use), and the definitions follow at the end as
+ * a numbered list under a rule. Code fences are left as they are; text without definitions comes back unchanged.
+ */
+internal fun resolveFootnotes(text: String): String {
+    if (!text.contains("[^")) return text
+    val defs = LinkedHashMap<String, StringBuilder>()
+    val body = ArrayList<String>()
+    var inFence = false
+    var current: StringBuilder? = null
+    for (line in text.lines()) {
+        if (line.trimStart().startsWith("```")) {
+            inFence = !inFence
+            current = null
+            body.add(line)
+            continue
+        }
+        if (!inFence) {
+            val def = FOOTNOTE_DEF.find(line)
+            if (def != null) {
+                current = StringBuilder(def.groupValues[2].trim()).also { defs[def.groupValues[1]] = it }
+                continue
+            }
+            if (current != null && line.isNotBlank() && (line.startsWith("    ") || line.startsWith("\t"))) {
+                current.append(' ').append(line.trim())
+                continue
+            }
+            current = null
+        }
+        body.add(line)
+    }
+    if (defs.isEmpty()) return text
+    val order = ArrayList<String>()
+    inFence = false
+    val out = body.map { line ->
+        when {
+            line.trimStart().startsWith("```") -> { inFence = !inFence; line }
+            inFence -> line
+            else -> FOOTNOTE_REF.replace(line) { r ->
+                val label = r.groupValues[1]
+                if (label !in defs) r.value
+                else {
+                    if (label !in order) order.add(label)
+                    (order.indexOf(label) + 1).toString().map { SUPERSCRIPT_DIGITS[it - '0'] }.joinToString("")
+                }
+            }
+        }
+    }
+    defs.keys.filter { it !in order }.forEach { order.add(it) }
+    return out.joinToString("\n").trimEnd() + "\n\n---\n\n" +
+        order.mapIndexed { n, label -> "${n + 1}. ${defs[label]}" }.joinToString("\n")
+}
+
+/** [s] with the text inside `inline code` blanked (same length, so positions still match). */
+private fun maskInlineCode(s: String): String {
+    if (s.indexOf('`') < 0) return s
+    val out = StringBuilder(s)
+    var inCode = false
+    for (k in s.indices) {
+        if (s[k] == '`') inCode = !inCode
+        else if (inCode) out.setCharAt(k, ' ')
+    }
+    return out.toString()
+}
+
+/** Runs of white space in a `<details>` summary (made once, not per block). */
+private val SUMMARY_SPACES = Regex("\\s+")
+
+/** A `<details>` block read by [parseDetailsAt]: the block, the line after it, and text that followed `</details>`. */
+internal class DetailsParse(val block: MarkdownBlock.Details, val next: Int, val trailing: String)
+
+/**
+ * The `<details>` block opening at [lines][start]. It ends at its own `</details>`: nested blocks are counted (and kept
+ * in the body, which is drawn as markdown again) and tags inside code fences don't count. It is open only when its
+ * tag says `open`. The `<summary>` may share the line with `<details>` or span lines; text after `</details>` on the
+ * same line comes back as [DetailsParse.trailing]. Unclosed (still streaming): the rest of the text is its body.
+ */
+internal fun parseDetailsAt(lines: List<String>, start: Int): DetailsParse {
+    val open = DETAILS_OPEN_TAG.find(lines[start])
+    val defaultOpen = open?.groupValues?.get(1)?.let { DETAILS_OPEN_ATTR.containsMatchIn(it) } == true
+    val inner = mutableListOf<String>()
+    var depth = 1
+    var inFence = false
+    var trailing = ""
+    var i = start
+    var segment = if (open != null) lines[start].substring(open.range.last + 1) else lines[start]
+    while (true) {
+        val fence = segment.trimStart().startsWith("```")
+        if (inFence || fence) {
+            if (fence) inFence = !inFence
+            inner.add(segment)
+        } else {
+            var cut = -1
+            // a tag written as `code` ("use `<details>` for…") is text, not a block
+            for (m in DETAILS_TAG.findAll(maskInlineCode(segment))) {
+                if (m.groupValues[1].isEmpty()) depth++ else depth--
+                if (depth == 0) {
+                    cut = m.range.first
+                    trailing = segment.substring(m.range.last + 1)
+                    break
+                }
+            }
+            if (cut >= 0) {
+                inner.add(segment.substring(0, cut))
+                i++
+                break
+            }
+            inner.add(segment)
+        }
+        i++
+        if (i >= lines.size) break
+        segment = lines[i]
+    }
+    var body = inner.joinToString("\n").trimStart()
+    var summary = L.common.details
+    val block = SUMMARY_BLOCK.find(body)
+    if (block != null) {
+        summary = block.groupValues[1]
+        body = body.substring(block.range.last + 1)
+    } else SUMMARY_LINE.find(body.lineSequence().first())?.let { m ->
+        // an unclosed <summary>: its line is the title
+        summary = m.groupValues[1]
+        body = body.substringAfter('\n', "")
+    }
+    summary = summary.replace(INLINE_HTML_TAG, "").replace(SUMMARY_SPACES, " ").trim().ifBlank { L.common.details }
+    return DetailsParse(MarkdownBlock.Details(summary = summary, body = body.trim(), defaultOpen = defaultOpen), i, trailing)
+}
+
 fun parseMarkdownBlocks(
     rawText: String,
     toolCalls: List<ai.antigem.domain.model.ToolCall> = emptyList()
@@ -2897,7 +3148,8 @@ fun parseMarkdownBlocks(
         rawText.replace(CHAT_TITLE_REGEX, "").replace(INFLIGHT_CHAT_TITLE_REGEX, "")
     } else rawText
 
-    val lines = cleanedText.lines()
+    // footnotes: [^1] references become superscript numbers, their definitions a numbered list at the end
+    val lines = resolveFootnotes(cleanedText).lines()
     var i = 0
 
     while (i < lines.size) {
@@ -3149,8 +3401,13 @@ fun parseMarkdownBlocks(
             } else if (StemKind.fromLang(lang) != null && i < lines.size) {
                 // only once the closing ``` arrived: a block still streaming in stays code (no TeX run per token)
                 result.add(MarkdownBlock.Stem(kind = StemKind.fromLang(lang)!!, code = codeLines.joinToString("\n").trim()))
-            } else if (lang.equals("interactive_ui", ignoreCase = true) || lang.equals("interactive_app", ignoreCase = true) || lang.equals("html_app", ignoreCase = true) || lang.equals("canvas_app", ignoreCase = true) || lang.equals("widget", ignoreCase = true) || lang.equals("ui", ignoreCase = true) || lang.equals("mini_app", ignoreCase = true)) {
-                result.add(MarkdownBlock.InteractiveUi(htmlCode = codeLines.joinToString("\n").trim()))
+            } else if (isAppLang(lang.substringBefore(':'))) {
+                // ```html_app (one page), ```html_app:index.html (a site whose other files are ```css:style.css … blocks
+                // in this message, see groupAppFiles) or ```html_app with only /abs/path/page.html (a site on disk)
+                val code = codeLines.joinToString("\n").trim()
+                val entry = lang.substringAfter(':', "").trim().let { appFilePath(it) ?: "" }
+                val sitePath = code.takeIf { !it.contains('\n') && it.startsWith("/") && (it.endsWith(".html", true) || it.endsWith(".htm", true)) } ?: ""
+                result.add(MarkdownBlock.InteractiveUi(htmlCode = code, entry = entry, sitePath = sitePath, complete = i < lines.size))
             } else {
                 result.add(MarkdownBlock.Code(language = lang, code = codeLines.joinToString("\n")))
             }
@@ -3158,24 +3415,14 @@ fun parseMarkdownBlocks(
             continue
         }
 
-        // 4. <details> and <summary> Collapsible Sections
-        if (line.trimStart().startsWith("<details", ignoreCase = true)) {
-            val isOpen = line.contains("open", ignoreCase = true)
-            var summary = L.common.details
-            val bodyLines = mutableListOf<String>()
-            i++
-
-            while (i < lines.size && !lines[i].trimStart().startsWith("</details>", ignoreCase = true)) {
-                val currLine = lines[i]
-                if (currLine.trimStart().startsWith("<summary>", ignoreCase = true)) {
-                    summary = currLine.replace(Regex("</?summary>", RegexOption.IGNORE_CASE), "").trim()
-                } else {
-                    bodyLines.add(currLine)
-                }
-                i++
-            }
-            result.add(MarkdownBlock.Details(summary = summary, body = bodyLines.joinToString("\n").trim(), defaultOpen = isOpen))
-            i++
+        // 4. <details> and <summary> Collapsible Sections (nested ones stay in the body; see parseDetailsAt)
+        if (DETAILS_OPEN_TAG.containsMatchIn(line)) {
+            val details = parseDetailsAt(lines, i)
+            result.add(details.block)
+            i = details.next
+            // text after </details> on its line is markdown of its own (without the reply's tool calls: that parse would
+            // add every card it did not place again)
+            if (details.trailing.isNotBlank()) result.addAll(parseMarkdownBlocks(details.trailing))
             continue
         }
 
@@ -3398,7 +3645,51 @@ fun parseMarkdownBlocks(
         }
     }
 
-    return result
+    return groupAppFiles(result, lines)
+}
+
+private fun isAppLang(lang: String): Boolean = lang.lowercase() in APP_LANGS
+
+private val APP_LANGS = setOf("interactive_ui", "interactive_app", "html_app", "canvas_app", "widget", "ui", "mini_app")
+
+/** A file name after ```lang: — a relative path inside the app (no "..", no hidden parts), or null. */
+private fun appFilePath(raw: String): String? {
+    val p = raw.trim().removePrefix("./").trimStart('/')
+    if (p.isEmpty() || p.length > 200 || p.any { it.isWhitespace() || it == '\\' || it == '?' || it == '#' }) return null
+    if (p.split('/').any { it.isEmpty() || it.startsWith(".") }) return null
+    return p
+}
+
+/**
+ * A multi-file app: when a message has an ```html_app:<entry> block, its ```lang:<path> code blocks (css:style.css,
+ * js:app.js, html_app:about.html …) are the app's other files. They join the first named app block (one card, with a
+ * file picker in its Code tab) instead of showing as code. Without a named app block, nothing changes. While a fence
+ * is still open a file may still be arriving: the app waits (no reload per token).
+ */
+private fun groupAppFiles(blocks: MutableList<MarkdownBlock>, lines: List<String>): List<MarkdownBlock> {
+    val appIndex = blocks.indexOfFirst { it is MarkdownBlock.InteractiveUi && it.entry.isNotEmpty() && it.sitePath.isEmpty() }
+    if (appIndex < 0) return blocks
+    val app = blocks[appIndex] as MarkdownBlock.InteractiveUi
+    val files = linkedMapOf(app.entry to app.htmlCode)
+    val out = ArrayList<MarkdownBlock>(blocks.size)
+    var appAt = 0
+    blocks.forEachIndexed { index, block ->
+        if (index == appIndex) {
+            appAt = out.size
+            return@forEachIndexed
+        }
+        val named = when {
+            block is MarkdownBlock.Code && block.language.contains(':') ->
+                appFilePath(block.language.substringAfter(':'))?.let { it to block.code.trimEnd() }
+            block is MarkdownBlock.InteractiveUi && block.entry.isNotEmpty() && block.sitePath.isEmpty() -> block.entry to block.htmlCode
+            else -> null
+        }
+        if (named != null) files.putIfAbsent(named.first, named.second) else out.add(block)
+    }
+    // an open fence anywhere: a file may still be arriving
+    val streaming = lines.count { it.trimStart().startsWith("```") } % 2 == 1
+    out.add(appAt, app.copy(files = files, complete = app.complete && !streaming))
+    return out
 }
 
 /**
@@ -3474,3 +3765,11 @@ private fun parseTable(lines: List<String>, startIndex: Int): Pair<MarkdownBlock
 
     return Pair(MarkdownBlock.Table(headers, rows, normalizedAlignments), currIndex)
 }
+
+/**
+ * A formula JLaTeXMath should not expand (it has no depth limit): very long, or defining many macros (macros that
+ * call each other can blow up). It shows as its source text instead.
+ */
+private val latexMacroDef = Regex("""\\(?:re)?newcommand|\\def\b|\\let\b""")
+internal fun latexTooHeavy(tex: String): Boolean =
+    tex.length > 8_000 || latexMacroDef.findAll(tex).take(9).count() > 8

@@ -1,6 +1,8 @@
 package ai.antigem.ui.jarvis
 
 import ai.antigem.ui.components.bouncyVerticalScroll
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 import android.Manifest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.*
@@ -25,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.data.agent.claude.ClaudeMcpAddRequest
+import ai.antigem.data.jarvis.JarvisAvatar
 import ai.antigem.data.jarvis.JarvisController
 import ai.antigem.data.jarvis.JarvisPreferences
 import ai.antigem.data.jarvis.JarvisSkill
@@ -104,6 +109,7 @@ fun JarvisSettingsScreen(cardBg: Color, cardBorder: BorderStroke, onOpen: (Jarvi
                     AgentKind.CLAUDE.name -> L.common.claudeCode
                     AgentKind.OPENCODE.name -> "OpenCode"
                     AgentKind.CODEX.name -> L.common.codex
+                    AgentKind.DSH.name -> L.common.deepseekHarness
                     else -> L.jarvis.settings.notSet
                 }),
                 row(JarvisSettingsPage.PERSONALITY, I.Face, c.accentPink, L.jarvis.settings.personalityYou),
@@ -151,6 +157,8 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
         AgentKind.AGY -> L.common.antigravity
         AgentKind.OPENCODE -> "OpenCode"
         AgentKind.CODEX -> L.common.codex
+        AgentKind.LOCAL -> L.common.onDevice
+        AgentKind.DSH -> L.common.deepseekHarness
         null -> L.jarvis.settings.theAgent
     }
 
@@ -168,7 +176,7 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                 JCard(cardBg, cardBorder, "") {
                     val enabledAgents by vm.enabledAgents.collectAsState()
                     JChips(
-                        listOf(AgentKind.CLAUDE.name to L.common.claudeCode, AgentKind.AGY.name to L.common.antigravity, AgentKind.OPENCODE.name to "OpenCode", AgentKind.CODEX.name to L.common.codex),
+                        listOf(AgentKind.CLAUDE.name to L.common.claudeCode, AgentKind.AGY.name to L.common.antigravity, AgentKind.OPENCODE.name to "OpenCode", AgentKind.CODEX.name to L.common.codex, AgentKind.DSH.name to L.common.deepseekHarness),
                         agentName
                     ) { P.agent.set(it); P.modelId.set("") }
                     if (agent == null) {
@@ -180,6 +188,7 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                         AgentKind.CLAUDE -> vm.claudeBackend.availableModels
                         AgentKind.OPENCODE -> vm.openCodeBackend.availableModels
                         AgentKind.CODEX -> vm.codexBackend.availableModels
+                        AgentKind.DSH -> vm.dshBackend.availableModels
                         else -> vm.agyBackend.enabledModels
                     }).collectAsState()
                     val modelId by P.modelId.state.collectAsState()
@@ -222,9 +231,7 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                     if (agent == null) {
                         JHint(L.jarvis.settings.pickTheAgentJarvisTalksTo2)
                     } else JCard(cardBg, cardBorder, L.jarvis.settings.setupForAgenttitle(agentTitle)) {
-                        val deviceId = remember(context) {
-                            runCatching { android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "" }.getOrDefault("")
-                        }
+                        val deviceId = remember(context) { ai.antigem.data.remote.LocalServerAuth.key(context) }
                         val headers = if (deviceId.isNotBlank()) mapOf("X-Device-Id" to deviceId) else emptyMap()
                         val url = "http://127.0.0.1:${AndroidLocalBridgeServer.DEFAULT_PORT}/jarvis"
                         val name = AndroidLocalBridgeServer.JARVIS_MCP_NAME
@@ -245,23 +252,27 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                         // Codex keeps them in its own config.toml
                         var codexServers by remember { mutableStateOf<Set<String>>(emptySet()) }
                         val reloadCodexMcp: () -> Unit = { scope.launch { vm.codexBackend.mcpServerNames().onSuccess { codexServers = it } } }
+                        // DeepSeek Harness keeps them in the bridge's dsh settings
+                        val dshConfig by vm.dshBackend.settings.config.collectAsState()
                         LaunchedEffect(agent) {
                             when (agent) {
                                 AgentKind.CLAUDE -> vm.claudeConfig.loadMcp(null)
                                 AgentKind.OPENCODE -> reloadOpenCodeMcp()
                                 AgentKind.CODEX -> reloadCodexMcp()
+                                AgentKind.DSH -> vm.dshBackend.settings.refresh()
                                 else -> vm.loadMcpServers()
                             }
                         }
                         val mcpState = when (agent) {
                             AgentKind.CLAUDE -> claudeServers.firstOrNull { it.name == name }?.status
-                            AgentKind.OPENCODE, AgentKind.CODEX -> null
+                            AgentKind.OPENCODE, AgentKind.CODEX, AgentKind.DSH -> null
                             else -> agyServers.firstOrNull { it.name == name }?.status
                         }
                         val mcpAdded = when (agent) {
                             AgentKind.CLAUDE -> claudeServers.any { it.name == name }
                             AgentKind.OPENCODE -> name in openCodeServers
                             AgentKind.CODEX -> name in codexServers
+                            AgentKind.DSH -> dshConfig?.mcp?.any { it.name == name && !it.disabled } == true
                             else -> agyServers.any { it.name == name }
                         }
                         JStep(
@@ -269,7 +280,16 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                             if (mcpAdded) L.jarvis.settings.addedValue((mcpState?.let { " · $it" } ?: "")) else L.jarvis.settings.requiredTheseAreTheToolsJarvis,
                             mcpAdded, if (mcpAdded) L.common.refresh else L.common.add
                         ) {
-                            if (agent == AgentKind.CODEX) {
+                            if (agent == AgentKind.DSH) {
+                                val cfg = dshConfig
+                                if (mcpAdded || cfg == null) vm.dshBackend.settings.refresh()
+                                else {
+                                    val server = ai.antigem.data.agent.dsh.DshMcpServer(name = name, transport = "streamable-http", url = url, headers = headers)
+                                    vm.dshBackend.settings.saveMcp(cfg.mcp.filter { it.name != name } + server) { err ->
+                                        Toast.makeText(context, err ?: L.jarvis.settings.addedToDsh, if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            } else if (agent == AgentKind.CODEX) {
                                 if (mcpAdded) reloadCodexMcp()
                                 else scope.launch {
                                     vm.codexBackend.addRemoteMcp(name, url, headers)
@@ -654,6 +674,7 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                     val transcript by P.showTranscript.state.collectAsState()
                     JSwitch(L.jarvis.settings.showWhatJarvisHeardAndSaid, null, transcript) { P.showTranscript.set(it) }
                 }
+                JarvisAvatarSection(cardBg, cardBorder)
             }
             JarvisSettingsPage.CHAT -> {
                 JCard(cardBg, cardBorder, "") {
@@ -669,7 +690,7 @@ fun JarvisSettingsSectionPage(page: JarvisSettingsPage, cardBg: Color, cardBorde
                     val carry by P.carryOver.state.collectAsState()
                     JSwitch(L.jarvis.settings.carryTheConversationOver, L.jarvis.settings.aNewChatStartsWithThe, carry) { P.carryOver.set(it) }
                     val count by P.currentChatMessages.state.collectAsState()
-                    Text(L.jarvis.settings.currentChatCountMessageValue(count, if (count == 1) "" else "s"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    Text(L.jarvis.settings.currentChatMessages(count), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                     OutlinedButton(onClick = { JarvisController.newSession(carry = carry); Toast.makeText(context, L.jarvis.settings.theNextMessageStartsANew, Toast.LENGTH_SHORT).show() }) {
                         Text(L.jarvis.settings.startAFreshChatNow)
                     }
@@ -772,6 +793,134 @@ private fun PhraseEditor(phrases: List<String>, other: List<String>, otherName: 
     }
 }
 
+/**
+ * Settings → Jarvis → Screen & look → Custom avatar: the switch, one picture per state (tap: pick and crop, or change /
+ * adjust / remove), a folder import and the picture's size in the orb. Previews are read only while this page shows.
+ */
+@Composable
+private fun JarvisAvatarSection(cardBg: Color, cardBorder: BorderStroke) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val P = JarvisPreferences
+    val on by P.avatarEnabled.state.collectAsState()
+    val fill by P.avatarScale.state.collectAsState()
+    val version by JarvisAvatar.version.collectAsState()
+    var previews by remember { mutableStateOf<Map<JarvisAvatar.Slot, androidx.compose.ui.graphics.ImageBitmap>>(emptyMap()) }
+    LaunchedEffect(version) { previews = JarvisAvatar.loadAll() }
+    // survives the activity being recreated while the system picker is open
+    var pickFor by rememberSaveable { mutableStateOf<JarvisAvatar.Slot?>(null) }
+    var crop by remember { mutableStateOf<Pair<JarvisAvatar.Slot, android.graphics.Bitmap>?>(null) }
+    var menuFor by remember { mutableStateOf<JarvisAvatar.Slot?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val slot = pickFor
+        pickFor = null
+        if (uri == null || slot == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val bmp = JarvisAvatar.decodeSource(context, uri)
+            busy = false
+            if (bmp == null) toast(L.jarvis.settings.avatarCouldNotRead) else crop = slot to bmp
+        }
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val n = JarvisAvatar.importFolder(context, uri)
+            busy = false
+            if (n > 0) {
+                if (!P.avatarEnabled.value) P.avatarEnabled.set(true)
+                toast(L.jarvis.settings.avatarImported(n))
+            } else {
+                toast(L.jarvis.settings.avatarNoneFound)
+            }
+        }
+    }
+    fun pick(slot: JarvisAvatar.Slot) {
+        pickFor = slot
+        try { picker.launch("image/*") } catch (_: Throwable) { pickFor = null; toast(L.jarvis.settings.avatarNoPicker) }
+    }
+    fun label(slot: JarvisAvatar.Slot) = when (slot) {
+        JarvisAvatar.Slot.IDLE -> L.jarvis.settings.avatarIdle
+        JarvisAvatar.Slot.LISTENING -> L.jarvis.settings.avatarListening
+        JarvisAvatar.Slot.THINKING -> L.jarvis.settings.avatarThinking
+        JarvisAvatar.Slot.SPEAKING -> L.jarvis.settings.avatarSpeaking
+        JarvisAvatar.Slot.ATTENTION -> L.jarvis.settings.avatarAttention
+        JarvisAvatar.Slot.BANNER -> L.jarvis.settings.avatarBanner
+    }
+
+    JCard(cardBg, cardBorder, "") {
+        JSwitch(L.jarvis.settings.customAvatar, L.jarvis.settings.customAvatarHint, on) { P.avatarEnabled.set(it) }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            JarvisAvatar.Slot.entries.forEach { slot ->
+                val img = previews[slot]
+                Column(Modifier.width(62.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box {
+                        Box(
+                            Modifier.size(52.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(Color(0xFF0D1422))
+                                .border(1.dp, if (img != null) JarvisCyan else Color.White.copy(alpha = 0.2f), androidx.compose.foundation.shape.CircleShape)
+                                .clickable(enabled = !busy) { if (img != null) menuFor = slot else pick(slot) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (img != null) androidx.compose.foundation.Image(img, label(slot), Modifier.fillMaxSize())
+                            else Text("+", fontSize = 20.sp, color = Color.White.copy(alpha = 0.5f))
+                        }
+                        DropdownMenu(expanded = menuFor == slot, onDismissRequest = { menuFor = null }) {
+                            DropdownMenuItem(text = { Text(L.common.change) }, onClick = { menuFor = null; pick(slot) })
+                            DropdownMenuItem(text = { Text(L.jarvis.settings.avatarAdjust) }, onClick = {
+                                menuFor = null
+                                busy = true
+                                scope.launch {
+                                    val src = JarvisAvatar.loadSource(slot)
+                                    busy = false
+                                    if (src == null) toast(L.jarvis.settings.avatarCouldNotRead) else crop = slot to src
+                                }
+                            })
+                            DropdownMenuItem(text = { Text(L.common.remove) }, onClick = {
+                                menuFor = null
+                                scope.launch { JarvisAvatar.remove(slot) }
+                            })
+                        }
+                    }
+                    Text(label(slot), fontSize = 11.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                }
+            }
+        }
+        JHint(L.jarvis.settings.avatarSlotsHint)
+        if (on && JarvisAvatar.Slot.IDLE !in previews) JHint(L.jarvis.settings.avatarNoIdleHint)
+        if (on && previews.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    JSlider(L.jarvis.settings.avatarSize, fill, 0.6f..1f, "${(fill * 100).toInt()}%") { P.avatarScale.set(it) }
+                }
+                Spacer(Modifier.width(12.dp))
+                IdleOrb(54.dp, 0, false)
+            }
+        }
+        OutlinedButton(enabled = !busy, onClick = {
+            try { folderPicker.launch(null) } catch (_: Throwable) { toast(L.jarvis.settings.avatarNoPicker) }
+        }) { Text(L.jarvis.settings.avatarImportFolder) }
+        JHint(L.jarvis.settings.avatarImportFolderHint)
+    }
+
+    crop?.let { (slot, bmp) ->
+        AvatarCropDialog(bmp, onDismiss = { crop = null }) { source, round ->
+            crop = null
+            scope.launch {
+                if (JarvisAvatar.save(slot, source, round)) {
+                    if (!P.avatarEnabled.value) P.avatarEnabled.set(true)
+                } else {
+                    toast(L.jarvis.settings.avatarCouldNotSave)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun JCard(bg: Color, border: BorderStroke, title: String, content: @Composable ColumnScope.() -> Unit) {
     Card(
@@ -789,13 +938,13 @@ private fun JCard(bg: Color, border: BorderStroke, title: String, content: @Comp
 
 @Composable
 private fun JSwitch(title: String, subtitle: String?, checked: Boolean, enabledSwitch: Boolean = true, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().toggleRowSemantics(checked, onChange, enabled = enabledSwitch), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
             if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
         }
         Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onChange, enabled = enabledSwitch)
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabledSwitch, modifier = Modifier.mergedIntoRow())
     }
 }
 

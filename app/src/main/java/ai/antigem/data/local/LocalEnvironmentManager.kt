@@ -25,8 +25,6 @@ import org.apache.commons.compress.archivers.ar.ArArchiveEntry
 import org.apache.commons.compress.archivers.ar.ArArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
-import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.*
@@ -80,6 +78,13 @@ object LocalEnvironmentManager {
     val HARDCODED_ROOTFS_ASSET: String = if (IS_X86_64) "bootrapz_x86_64_2026-11-20.zip" else "bootrapz_2026-11-19.zip"
     val HARDCODED_ROOTFS_URL: String = "https://github.com/Santoshkurmi/antigem/releases/download/$HARDCODED_ROOTFS_TAG/$HARDCODED_ROOTFS_ASSET"
     val HARDCODED_ROOTFS_SIZE_BYTES: Long = if (IS_X86_64) 419_473_812L else 400_054_861L
+    /**
+     * sha256 of [HARDCODED_ROOTFS_ASSET] (GitHub's digest of the release asset; the Hugging Face copy is the same file).
+     * A download that differs is refused: TLS alone would trust whoever controls either account.
+     */
+    val HARDCODED_ROOTFS_SHA256: String =
+        if (IS_X86_64) "efa5a6a098548444e7bc33e5e78bafa4389c27e923a4b9546c7ed5f119890e3b"
+        else "1fbf9c908375184a8c33c1ea6defbe9f74291488efee74f2760a08604a6f354b"
     /** The download size the installers show for "Full environment". */
     val ROOTFS_SIZE_LABEL: String = if (IS_X86_64) "~400 MB" else "~350 MB"
     /** The mirrors that host this CPU's rootfs: the x86_64 one is only on GitHub. */
@@ -338,12 +343,106 @@ object LocalEnvironmentManager {
         }
     }
 
+    /** The app's OpenCode launcher: `$PREFIX/bin/opencode` (only while the in-app install exists, see [ensureOpenCodeWrapper]). */
+    fun getOpenCodeWrapperFile(context: Context): File = File(getBinDir(context), "opencode")
+
+    private const val OPENCODE_WRAPPER_MARKER = "# OpenCode launcher written by AntiGem"
+
+    /**
+     * Writes the OpenCode launcher, so `opencode` works in the terminal. The app installs OpenCode's official glibc build
+     * in `~/.opencode/bin` (not on the PATH), which Android cannot start by itself (the kernel finds no /lib/ld-linux
+     * loader and reports "no such file or directory"): the launcher starts it through the bundled glibc loader, the way
+     * the bridge does. It exists only while that binary does, because the bridge also looks for `opencode` on the PATH
+     * and a launcher alone would look like an installed OpenCode. A `$PREFIX/bin/opencode` that is not ours (an npm
+     * install) is left alone. Called on every server start, new terminal and finished in-app install; only rewrites what
+     * changed.
+     */
+    fun ensureOpenCodeWrapper(context: Context) {
+        if (AuthPreferences(context).isChrootModeSync()) return
+        try {
+            val prefix = getPrefixDir(context).absolutePath
+            val home = getHomeDir(context).absolutePath
+            val bin = getBinDir(context)
+            if (!bin.exists()) return
+            val target = File(home, ".opencode/bin/opencode")
+            val wrapper = getOpenCodeWrapperFile(context)
+            // a small regular file with our marker; exists() follows links, so a dangling link counts as free
+            val ours = !isSymlink(wrapper) && wrapper.isFile && wrapper.length() < 8192 &&
+                wrapper.readText().contains(OPENCODE_WRAPPER_MARKER)
+            if (!target.isFile) {
+                if (ours) wrapper.delete()
+                return
+            }
+            if (wrapper.exists() && !ours) return
+            val shimLine = GLIBC_SIGSYS_SHIM?.let {
+                "# x86_64: rewrites the syscalls Android blocks there for glibc programs (scripts/x86_64-glibc)\n" +
+                    "export LD_AUDIT=\"${'$'}GLIBC_LIB/$it\"\n"
+            } ?: ""
+            val script = """
+                |#!$prefix/bin/bash
+                |$OPENCODE_WRAPPER_MARKER (edits are overwritten; removed when OpenCode is uninstalled).
+                |# The app installs OpenCode's official glibc build in ~/.opencode/bin: start it through the bundled loader.
+                |TARGET="${target.absolutePath}"
+                |GLIBC_LIB="$prefix/glibc/lib"
+                |LOADER="${'$'}GLIBC_LIB/$GLIBC_LOADER"
+                |if [ ! -f "${'$'}TARGET" ]; then
+                |    echo "OpenCode is not installed. Install it in AntiGem: Settings > OpenCode." >&2
+                |    exit 127
+                |fi
+                |if [ ! -x "${'$'}LOADER" ]; then
+                |    echo "The glibc runtime is missing (${'$'}LOADER). Reopen AntiGem to restore it." >&2
+                |    exit 127
+                |fi
+                |# termux-exec is a bionic library: it must not be preloaded into the glibc process
+                |unset LD_PRELOAD
+                |# Android has no /tmp; OpenCode keeps its temp files in ${'$'}TMPDIR
+                |[ -n "${'$'}TMPDIR" ] || export TMPDIR="$prefix/tmp"
+                |${shimLine}# Through the loader OpenCode thinks it *is* the loader, so its own start of the background server
+                |# ("<itself> serve --service") fails. Start that server here first: OpenCode then finds and reuses it.
+                |case "${'$'}1" in
+                |    -v|--version|-h|--help|serve|service|upgrade|uninstall|completion) ;;
+                |    *)
+                |        REG="${'$'}{XDG_STATE_HOME:-${'$'}HOME/.local/state}/opencode/service.json"
+                |        PID=""
+                |        [ -f "${'$'}REG" ] && PID=${'$'}(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "${'$'}REG" | head -n 1)
+                |        if [ -z "${'$'}PID" ] || ! kill -0 "${'$'}PID" 2>/dev/null; then
+                |            if command -v setsid >/dev/null 2>&1; then DETACH="setsid"; else DETACH="nohup"; fi
+                |            ${'$'}DETACH "${'$'}LOADER" --library-path "${'$'}GLIBC_LIB" "${'$'}TARGET" serve --service </dev/null >/dev/null 2>&1 &
+                |            SPID=${'$'}!
+                |            # wait (up to 30 s) until the server has registered itself
+                |            for _ in ${'$'}(seq 150); do
+                |                grep -Eq "\"pid\": *${'$'}SPID([^0-9]|${'$'})" "${'$'}REG" 2>/dev/null && break
+                |                kill -0 "${'$'}SPID" 2>/dev/null || { echo "The OpenCode server did not start." >&2; break; }
+                |                sleep 0.2
+                |            done
+                |        fi
+                |        ;;
+                |esac
+                |exec "${'$'}LOADER" --library-path "${'$'}GLIBC_LIB" "${'$'}TARGET" "${'$'}@"
+                |""".trimMargin()
+            if (ours && wrapper.readText() == script) return
+            if (isSymlink(wrapper)) wrapper.delete()
+            val tmp = File(bin, ".opencode.tmp")
+            tmp.writeText(script)
+            tmp.setExecutable(true, false)
+            tmp.setReadable(true, false)
+            if (!tmp.renameTo(wrapper)) {
+                wrapper.delete()
+                tmp.renameTo(wrapper)
+            }
+            wrapper.setExecutable(true, false)
+        } catch (e: Exception) {
+            Log.w(TAG, "OpenCode launcher setup failed: ${e.message}")
+        }
+    }
+
     const val PREF_TERMUX_API_PROVIDER = "termux_api_provider"
     /** The termux-* commands are handled by AntiGem itself (the default). */
     const val TERMUX_API_PROVIDER_BUILTIN = "builtin"
     /** The termux-* commands all go to AntiGem's Termux:API app ([termuxApiAppPackage]). */
     const val TERMUX_API_PROVIDER_EXTERNAL = "external"
     private const val PREF_TERMUX_API_PACKAGE_INSTALLED = "termux_api_package_auto_installed"
+    private const val PREF_RIPGREP_PACKAGE_INSTALLED = "ripgrep_package_auto_installed"
 
     /** One of the two at a time: [TERMUX_API_PROVIDER_EXTERNAL], or else [TERMUX_API_PROVIDER_BUILTIN]. */
     fun getTermuxApiProvider(context: Context): String {
@@ -415,36 +514,47 @@ object LocalEnvironmentManager {
     }
 
     /**
-     * Installs the termux-api package (the termux-* commands) when it is missing, once: a user who removes it later
-     * keeps it removed. Repairs it when older AntiGem versions damaged it. In the background; needs the network
-     * (without it, tried again at the next start).
+     * The packages every built-in environment gets: termux-api (the termux-* commands) and ripgrep (`rg`, which the
+     * agents search code with). Each one is installed when it is missing, once: a user who removes it later keeps it
+     * removed. termux-api is also repaired when older AntiGem versions damaged it. All missing ones go in one apt run,
+     * in the background; it needs the network (without it, tried again at the next start). When nothing is missing
+     * this is only a file check per package.
      */
-    fun ensureTermuxApiPackage(context: Context) {
+    fun ensureDefaultPackages(context: Context) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences("anti_gem_terminal_prefs", Context.MODE_PRIVATE)
-        val installed = isTermuxApiPackageInstalled(appContext)
-        val damaged = installed && isTermuxApiPackageDamaged(appContext)
-        if (installed && !damaged) {
-            if (!prefs.getBoolean(PREF_TERMUX_API_PACKAGE_INSTALLED, false)) prefs.edit().putBoolean(PREF_TERMUX_API_PACKAGE_INSTALLED, true).apply()
-            return
+        val prefixDir = getPrefixDir(appContext)
+        val defaults = listOf("termux-api" to PREF_TERMUX_API_PACKAGE_INSTALLED, "ripgrep" to PREF_RIPGREP_PACKAGE_INSTALLED)
+        fun isInstalled(pkg: String) = File(prefixDir, "var/lib/dpkg/info/$pkg.list").isFile
+        val damaged = isTermuxApiPackageInstalled(appContext) && isTermuxApiPackageDamaged(appContext)
+        val toInstall = mutableListOf<Pair<String, String>>()
+        for ((pkg, pref) in defaults) {
+            if (isInstalled(pkg)) {
+                if (!prefs.getBoolean(pref, false)) prefs.edit().putBoolean(pref, true).apply()
+                if (pkg == "termux-api" && damaged) toInstall += pkg to pref
+            } else if (!prefs.getBoolean(pref, false)) {
+                toInstall += pkg to pref
+            } // else: removed by the user
         }
-        if (!installed && prefs.getBoolean(PREF_TERMUX_API_PACKAGE_INSTALLED, false)) return // removed by the user
-        if (termuxApiPackageJob?.isActive == true) return
-        termuxApiPackageJob = managerScope.launch {
+        if (toInstall.isEmpty()) return
+        if (defaultPackagesJob?.isActive == true) return
+        defaultPackagesJob = managerScope.launch {
             val keep = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+            val names = toInstall.joinToString(" ") { it.first }
+            // --reinstall only changes the installed ones (a damaged termux-api); the missing ones are installed
             val command = "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q $keep " +
-                (if (damaged) "--reinstall " else "") + "termux-api"
+                (if (damaged) "--reinstall " else "") + names
             val result = executeCommand(command = command, context = appContext, timeoutSeconds = 600)
-            if (result.exitCode == 0 && isTermuxApiPackageInstalled(appContext)) {
-                prefs.edit().putBoolean(PREF_TERMUX_API_PACKAGE_INSTALLED, true).apply()
-                ensureTermuxApiDispatcher(appContext)
+            if (result.exitCode == 0) {
+                for ((pkg, pref) in toInstall) if (isInstalled(pkg)) prefs.edit().putBoolean(pref, true).apply()
+                if (toInstall.any { it.first == "termux-api" }) ensureTermuxApiDispatcher(appContext)
             } else {
-                Log.w(TAG, "Installing termux-api failed (exit ${result.exitCode}): ${result.output.takeLast(500)}")
+                Log.w(TAG, "Installing $names failed (exit ${result.exitCode}): ${result.output.takeLast(500)}")
             }
         }
     }
 
-    private var termuxApiPackageJob: Job? = null
+    private var defaultPackagesJob: Job? = null
 
     /**
      * The dispatcher (see [ensureTermuxApiDispatcher]): every call goes to the one handler of the chosen mode.
@@ -835,12 +945,14 @@ object LocalEnvironmentManager {
                             val startTime = System.currentTimeMillis()
 
                             val buffer = ByteArray(64 * 1024)
+                            val sha256 = java.security.MessageDigest.getInstance("SHA-256")
                             FileOutputStream(tempZipFile).use { outStream ->
                                 body.byteStream().use { inStream ->
                                     var read: Int
                                     var lastUpdate = System.currentTimeMillis()
                                     while (inStream.read(buffer).also { read = it } != -1) {
                                         outStream.write(buffer, 0, read)
+                                        sha256.update(buffer, 0, read)
                                         bytesReadTotal += read
 
                                         val now = System.currentTimeMillis()
@@ -866,6 +978,15 @@ object LocalEnvironmentManager {
                             }
 
                             finalDownloadedSize = tempZipFile.length()
+                            val gotSha = sha256.digest().joinToString("") { "%02x".format(it) }
+                            if (!gotSha.equals(HARDCODED_ROOTFS_SHA256, ignoreCase = true)) {
+                                Log.w(TAG, "Rootfs sha256 mismatch from $targetUrl: $gotSha (${finalDownloadedSize} bytes)")
+                                tempZipFile.delete()
+                                val errorMsg = L.local.environmentManager.theDownloadedEnvironmentIsNotThe
+                                updateInstallNotification(appContext, L.local.environmentManager.installationFailed, errorMsg, -2, ongoing = false, force = true)
+                                _installerState.value = LocalInstallerState.Error(errorMessage = errorMsg, canRetry = true)
+                                return@withContext false
+                            }
                             if (finalDownloadedSize >= MIN_BOOTSTRAP_SIZE_BYTES && validateArchiveIntegrity(tempZipFile)) {
                                 downloadSucceeded = true
                             } else {
@@ -991,6 +1112,13 @@ object LocalEnvironmentManager {
                         _installerState.value = LocalInstallerState.Error(errorMessage = errorMsg, canRetry = true)
                         return@withContext false
                     }
+                    // a plain http:// rootfs can be swapped by anyone on the network: the environment would run it
+                    if (!customUrl.startsWith("https://", ignoreCase = true)) {
+                        val errorMsg = L.local.environmentManager.onlyHttpsDownloadLinksAreAccepted
+                        updateInstallNotification(appContext, L.local.environmentManager.installationFailed, errorMsg, -2, ongoing = false, force = true)
+                        _installerState.value = LocalInstallerState.Error(errorMessage = errorMsg, canRetry = true)
+                        return@withContext false
+                    }
 
                     _installerState.value = LocalInstallerState.Downloading(
                         bytesDownloaded = 0L,
@@ -1028,12 +1156,14 @@ object LocalEnvironmentManager {
                             val startTime = System.currentTimeMillis()
 
                             val buffer = ByteArray(64 * 1024)
+                            val sha256 = java.security.MessageDigest.getInstance("SHA-256")
                             FileOutputStream(tempZipFile).use { outStream ->
                                 body.byteStream().use { inStream ->
                                     var read: Int
                                     var lastUpdate = System.currentTimeMillis()
                                     while (inStream.read(buffer).also { read = it } != -1) {
                                         outStream.write(buffer, 0, read)
+                                        sha256.update(buffer, 0, read)
                                         bytesReadTotal += read
 
                                         val now = System.currentTimeMillis()
@@ -1058,6 +1188,18 @@ object LocalEnvironmentManager {
                                 }
                             }
                             finalDownloadedSize = tempZipFile.length()
+                            // AntiGem's own rootfs through this path gets the same pinned check as Auto
+                            if (customUrl == HARDCODED_ROOTFS_URL || customUrl == HUGGINGFACE_ROOTFS_URL) {
+                                val gotSha = sha256.digest().joinToString("") { "%02x".format(it) }
+                                if (!gotSha.equals(HARDCODED_ROOTFS_SHA256, ignoreCase = true)) {
+                                    Log.w(TAG, "Rootfs sha256 mismatch from $customUrl: $gotSha")
+                                    tempZipFile.delete()
+                                    val errorMsg = L.local.environmentManager.theDownloadedEnvironmentIsNotThe
+                                    updateInstallNotification(appContext, L.local.environmentManager.installationFailed, errorMsg, -2, ongoing = false, force = true)
+                                    _installerState.value = LocalInstallerState.Error(errorMessage = errorMsg, canRetry = true)
+                                    return@withContext false
+                                }
+                            }
                             if (finalDownloadedSize < MIN_BOOTSTRAP_SIZE_BYTES) {
                                 val errorMsg = L.local.environmentManager.downloadedFileFromUrlIsOnly(formatFileSize(finalDownloadedSize))
                                 tempZipFile.delete()
@@ -1272,6 +1414,7 @@ object LocalEnvironmentManager {
                 } else {
                     GzipCompressorInputStream(rawStream)
                 }
+                val roots = writeRoots(prefixDir, homeDir)
                 TarArchiveInputStream(compressedStream).use { tarIn ->
                     var entry: TarArchiveEntry? = tarIn.nextEntry
                     while (entry != null) {
@@ -1279,6 +1422,7 @@ object LocalEnvironmentManager {
                         val cleanPath = rawName.removePrefix("./").removePrefix("/")
                         if (cleanPath.isNotEmpty()) {
                             val targetFile = rootfsTarget(cleanPath, prefixDir, homeDir)
+                                ?.takeIf { writableTarget(it, roots, entry.isDirectory) }
 
                             if (targetFile != null) {
                                 targetFile.parentFile?.let { p ->
@@ -1355,8 +1499,12 @@ object LocalEnvironmentManager {
                 val destDir = prefixDir
                 log("Extracting rootfs files from ZIP into ${destDir.absolutePath}...")
                 val symlinksFromTxt = mutableListOf<Pair<String, String>>()
-                CommonsZipFile(archiveToExtract).use { zip ->
-                    val entriesList = zip.entries.toList()
+                val roots = writeRoots(prefixDir, homeDir)
+                // java.util.zip, not commons-compress ZipFile: its ZipArchiveEntry calls ZipEntry.getLastAccessTime()
+                // (API 26+, not desugared), which crashes on Android 7. Unix modes come from the central directory.
+                val unixModes = readZipUnixModes(archiveToExtract)
+                java.util.zip.ZipFile(archiveToExtract).use { zip ->
+                    val entriesList = zip.entries().toList()
                     val totalEntries = entriesList.size
 
                     for (entry in entriesList) {
@@ -1383,11 +1531,12 @@ object LocalEnvironmentManager {
 
                         val cleanPath = rawName.removePrefix("./")
                         val targetFile = rootfsTarget(cleanPath, prefixDir, homeDir)
+                            ?.takeIf { writableTarget(it, roots, entry.isDirectory) }
 
                         if (targetFile != null) {
-                            val unixMode = entry.unixMode
+                            val unixMode = unixModes[rawName] ?: 0
 
-                            if (entry.isUnixSymlink) {
+                            if ((unixMode and 0xF000) == 0xA000) { // S_IFLNK: a symlink stored in the ZIP
                                 try {
                                     targetFile.parentFile?.let { p ->
                                         if (!p.exists()) {
@@ -1399,7 +1548,7 @@ object LocalEnvironmentManager {
                                         targetFile.setWritable(true, true)
                                         try { targetFile.delete() } catch (_: Exception) {}
                                     }
-                                    val symlinkTarget = zip.getUnixSymlink(entry)
+                                    val symlinkTarget = zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
                                     if (!symlinkTarget.isNullOrBlank()) {
                                         Os.symlink(symlinkTarget, targetFile.absolutePath)
                                     }
@@ -1482,6 +1631,7 @@ object LocalEnvironmentManager {
                             try {
                                 val cleanRel = linkRelPath.removePrefix("./")
                                 val linkFile = rootfsTarget(cleanRel, prefixDir, homeDir)
+                                    ?.takeIf { writableTarget(it, roots, false) }
 
                                 if (linkFile != null) {
                                     linkFile.parentFile?.let { p ->
@@ -1684,6 +1834,50 @@ object LocalEnvironmentManager {
     }
 
     /**
+     * Unix mode (file type + permission bits) of each ZIP entry made on Unix, by entry name, read from the ZIP's
+     * central directory: the same value commons-compress ZipArchiveEntry.unixMode gives, which java.util.zip does not
+     * expose. Empty if the central directory can't be read (e.g. ZIP64), so callers use their default modes.
+     */
+    private fun readZipUnixModes(file: File): Map<String, Int> = try {
+        RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            // End of central directory record: 22 bytes plus a comment of up to 65535 bytes, at the end of the file
+            val tailLen = minOf(len, 22L + 65535L).toInt()
+            val tail = ByteArray(tailLen)
+            raf.seek(len - tailLen)
+            raf.readFully(tail)
+            val t = java.nio.ByteBuffer.wrap(tail).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val eocd = (tailLen - 22 downTo 0).firstOrNull { t.getInt(it) == 0x06054b50 }
+                ?: return@use emptyMap<String, Int>()
+            val cdSize = t.getInt(eocd + 12).toLong() and 0xFFFFFFFFL
+            val cdOffset = t.getInt(eocd + 16).toLong() and 0xFFFFFFFFL
+            if (cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL || cdOffset + cdSize > len) return@use emptyMap<String, Int>()
+            val cd = ByteArray(cdSize.toInt())
+            raf.seek(cdOffset)
+            raf.readFully(cd)
+            val c = java.nio.ByteBuffer.wrap(cd).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val modes = HashMap<String, Int>()
+            var p = 0
+            // Central directory file headers: 46 fixed bytes, then name, extra field and comment
+            while (p + 46 <= cd.size && c.getInt(p) == 0x02014b50) {
+                val madeBy = c.getShort(p + 4).toInt() and 0xFFFF
+                val nameLen = c.getShort(p + 28).toInt() and 0xFFFF
+                val extraLen = c.getShort(p + 30).toInt() and 0xFFFF
+                val commentLen = c.getShort(p + 32).toInt() and 0xFFFF
+                val externalAttrs = c.getInt(p + 38)
+                if (p + 46 + nameLen > cd.size) break
+                // Host system 3 = Unix: the high 16 bits of the external attributes are st_mode
+                if (madeBy shr 8 == 3) modes[String(cd, p + 46, nameLen, Charsets.UTF_8)] = (externalAttrs ushr 16) and 0xFFFF
+                p += 46 + nameLen + extraLen + commentLen
+            }
+            modes
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Reading ZIP unix modes failed: ${e.message}")
+        emptyMap()
+    }
+
+    /**
      * Packages the archive left incomplete: files dpkg lists for them are missing (backups made by older versions of
      * backup_bootstrap left out every cache/ folder, npm's own code among them). They are reinstalled with apt, which
      * also rewrites them for this app. The termux-api package (the termux-* commands) is installed with them when it
@@ -1743,12 +1937,42 @@ object LocalEnvironmentManager {
             p = p.replaceFirst(ROOTFS_FILES_PREFIX, "")
         }
         p = p.trimEnd('/')
+        // "../" would leave usr/ and home/ (another app folder, shared_prefs, ...): such an entry is never extracted
+        if (p.split('/').any { it == ".." }) return null
         return when {
             p.isEmpty() || p == "usr" || p == "home" -> null
             p.startsWith("home/") -> File(homeDir, p.removePrefix("home/"))
             p.startsWith("usr/") -> File(prefixDir, p.removePrefix("usr/"))
             else -> File(prefixDir, p)
         }
+    }
+
+    /** [prefixDir] and [homeDir] with every link resolved: the only places a rootfs or backup archive may write to. */
+    private fun writeRoots(prefixDir: File, homeDir: File): List<File> =
+        listOf(prefixDir, homeDir).mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+
+    private fun insideRoots(file: File, roots: List<File>): Boolean =
+        roots.any { r -> file == r || file.path.startsWith(r.path + File.separator) }
+
+    /**
+     * Whether an archive entry may be written at [target]: its folder, with every link on the way followed, is still
+     * in usr/ or home/. A link an earlier entry made (or one that was already there) can't take a later entry
+     * anywhere else. A folder entry on a link that leads out has the link removed (a chmod would follow it).
+     */
+    private fun writableTarget(target: File, roots: List<File>, isDirectory: Boolean): Boolean {
+        val parent = runCatching { target.parentFile?.canonicalFile }.getOrNull() ?: return false
+        if (!insideRoots(parent, roots)) {
+            Log.w(TAG, "Not extracting ${target.path}: its folder leads outside the environment ($parent)")
+            return false
+        }
+        if (isDirectory && isSymlink(target)) {
+            val resolved = runCatching { target.canonicalFile }.getOrNull()
+            if (resolved == null || !insideRoots(resolved, roots)) {
+                Log.w(TAG, "Removing the link ${target.path}: it leads outside the environment ($resolved)")
+                runCatching { target.delete() }
+            }
+        }
+        return true
     }
 
     /** "data/data/<pkg>/files/", "data/user/0/<pkg>/files/" or any other folder path ending in files/, before usr/ or home/. */
@@ -2276,7 +2500,7 @@ All files created here persist inside the application.
                 pb.environment()["HOME"] = homeDir.absolutePath
                 pb.environment()["PATH"] = "${binDir.absolutePath}:/system/bin"
                 val process = pb.start()
-                process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                process.waitForCompat(5, java.util.concurrent.TimeUnit.SECONDS)
                 log("Generated fresh OpenSSH host keys via ssh-keygen -A")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to run ssh-keygen -A: ${e.message}")
@@ -2366,11 +2590,11 @@ All files created here persist inside the application.
                 onOutputLine?.invoke(line!!)
             }
 
-            val exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            val exited = process.waitForCompat(timeoutSeconds, TimeUnit.SECONDS)
             val durationMs = System.currentTimeMillis() - startTime
 
             if (!exited) {
-                process.destroyForcibly()
+                process.destroyForciblyCompat()
                 outputBuilder.append("\n[Process timed out after ${timeoutSeconds}s]")
                 LocalCommandResult(exitCode = 124, output = outputBuilder.toString().trim(), durationMs = durationMs)
             } else {
@@ -2472,6 +2696,9 @@ All files created here persist inside the application.
             return@withContext LocalCommandResult(1, msg, System.currentTimeMillis() - startTime)
         }
 
+        // this APK's own copy of a bundled script, also before the first server start after an update
+        LocalServerManager.ensureBundledScript(context, scriptName)
+
         // Find script binary
         var scriptFile = File(binDir, scriptName)
         if (!scriptFile.exists() || !scriptFile.canExecute()) {
@@ -2537,9 +2764,9 @@ All files created here persist inside the application.
                 durationMs = System.currentTimeMillis() - startTime
             )
         } finally {
-            if (process.isAlive) {
+            if (process.isAliveCompat) {
                 try {
-                    process.destroyForcibly()
+                    process.destroyForciblyCompat()
                 } catch (_: Exception) {}
             }
         }
@@ -2614,9 +2841,9 @@ All files created here persist inside the application.
             withContext(Dispatchers.Main) { onLogLine(msg) }
             LocalCommandResult(1, msg, System.currentTimeMillis() - startTime)
         } finally {
-            if (process.isAlive) {
+            if (process.isAliveCompat) {
                 try {
-                    process.destroyForcibly()
+                    process.destroyForciblyCompat()
                 } catch (_: Exception) {}
             }
         }

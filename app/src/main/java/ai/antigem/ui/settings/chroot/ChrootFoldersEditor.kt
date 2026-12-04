@@ -1,12 +1,13 @@
 package ai.antigem.ui.settings.chroot
 
 import ai.antigem.data.local.LocalEnvironmentManager
+import ai.antigem.data.local.StoragePaths
 import ai.antigem.data.local.chroot.ChrootBind
 import ai.antigem.data.local.chroot.ChrootManager
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
-import android.net.Uri
-import android.provider.DocumentsContract
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -77,7 +79,7 @@ internal fun ChrootFoldersEditor(user: String, binds: List<ChrootBind>, onChange
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val path = treeUriToPath(uri)
+        val path = StoragePaths.treeUriToPath(uri)
         if (path != null) choose(path)
         else pickError = L.settings.chrootFoldersEditor.thatFolderIsNotOnThe
     }
@@ -141,8 +143,8 @@ internal fun ChrootFoldersEditor(user: String, binds: List<ChrootBind>, onChange
             Text(L.settings.chrootFoldersEditor.n2WhereItShowsUpInside, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = AppColors.onBackground)
             OutlinedTextField(target, { target = it.trim(); targetEdited = true }, label = { Text(L.settings.chrootFoldersEditor.pathInsideUbuntu) }, singleLine = true,
                 placeholder = { Text("/home/$user/photos or /mnt/photos") }, modifier = Modifier.fillMaxWidth())
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(readOnly, { readOnly = it }, colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(readOnly, { readOnly = it }, role = Role.Checkbox)) {
+                Checkbox(readOnly, { readOnly = it }, colors = CheckboxDefaults.colors(checkedColor = ClaudeTerracotta), modifier = Modifier.mergedIntoRow())
                 Text(L.settings.chrootFoldersEditor.readOnlyUbuntuCanReadBut, fontSize = 12.sp, color = AppColors.onBackground)
             }
             val src = source.trim().trimEnd('/')
@@ -182,27 +184,4 @@ private fun suggestTarget(path: String, user: String, binds: List<ChrootBind>): 
     var n = 2
     while (binds.any { it.target == candidate }) candidate = "/home/$user/$base-${n++}"
     return candidate
-}
-
-/** The file path of a folder picked with the system picker: the phone's storage and SD cards (null: another provider). */
-private fun treeUriToPath(uri: Uri): String? {
-    val id = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
-    return when (uri.authority) {
-        "com.android.externalstorage.documents" -> {
-            val volume = id.substringBefore(':')
-            val rel = id.substringAfter(':', "").trim('/')
-            val root = when (volume) {
-                "primary" -> "/storage/emulated/0"
-                "home" -> "/storage/emulated/0/Documents"
-                else -> "/storage/$volume"
-            }
-            if (rel.isEmpty()) root else "$root/$rel"
-        }
-        "com.android.providers.downloads.documents" -> when {
-            id.startsWith("raw:") -> id.removePrefix("raw:")
-            id == "downloads" -> "/storage/emulated/0/Download"
-            else -> null
-        }
-        else -> null
-    }
 }

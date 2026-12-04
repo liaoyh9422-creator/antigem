@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.RocketLaunch
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
@@ -56,9 +57,19 @@ import ai.antigem.data.remote.AgyHubClient
 import ai.antigem.data.remote.SystemConnectionState
 import ai.antigem.data.remote.SystemStatus
 import ai.antigem.domain.model.AgentKind
+import ai.antigem.ui.components.a11yMinTouchTarget
 import ai.antigem.ui.components.accent
 import ai.antigem.ui.components.label
+import ai.antigem.ui.components.rememberTalkBackOn
 import ai.antigem.i18n.L
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 
 /** One agent's health: drives the split status dot, its popup, the accounts dialog and the new-chat picker. */
 data class AgentStatusEntry(
@@ -250,6 +261,39 @@ fun codexStatusEntry(
     }
 }
 
+fun dshStatusEntry(
+    state: ai.antigem.data.agent.dsh.DshState,
+    status: ai.antigem.data.agent.dsh.DshStatus?,
+    serverRestarting: Boolean,
+    onSetup: () -> Unit,
+    onRestartServer: () -> Unit,
+    onRetry: () -> Unit
+): AgentStatusEntry {
+    val color = when (state) {
+        ai.antigem.data.agent.dsh.DshState.READY -> SystemStatus.READY.dotColor
+        ai.antigem.data.agent.dsh.DshState.CHECKING -> SystemStatus.STARTING.dotColor
+        ai.antigem.data.agent.dsh.DshState.OFFLINE, ai.antigem.data.agent.dsh.DshState.DISABLED, ai.antigem.data.agent.dsh.DshState.OUTDATED -> SystemStatus.OFFLINE.dotColor
+        else -> ClaudeStatus.ERROR.dotColor
+    }
+    if (serverRestarting) {
+        return AgentStatusEntry(AgentKind.DSH, L.common.restarting, SystemStatus.STARTING.dotColor, L.agents.agentStatusUi.theLocalServerIsRestarting, pending = true)
+    }
+    fun entry(detail: String? = null, action: AgentStatusAction? = null) = AgentStatusEntry(
+        AgentKind.DSH, state.label, color, detail, action,
+        pending = state == ai.antigem.data.agent.dsh.DshState.CHECKING,
+        isReady = state == ai.antigem.data.agent.dsh.DshState.READY
+    )
+    return when (state) {
+        ai.antigem.data.agent.dsh.DshState.CHECKING -> entry(L.agents.agentStatusUi.startingWaitingForTheServer)
+        ai.antigem.data.agent.dsh.DshState.READY -> entry(status?.version?.takeIf { it.isNotBlank() }?.let { L.agents.agentStatusUi.dshVersion(it) })
+        ai.antigem.data.agent.dsh.DshState.NOT_INSTALLED -> entry(L.agents.agentStatusUi.deepseekHarnessIsNotInstalledYet, AgentStatusAction(L.common.install, onSetup))
+        ai.antigem.data.agent.dsh.DshState.DISABLED -> entry(L.agents.agentStatusUi.theServerWasStartedWithDeepseek, AgentStatusAction(L.common.restart, onRestartServer))
+        ai.antigem.data.agent.dsh.DshState.OUTDATED -> entry(L.agents.agentStatusUi.thisServerHasNoDeepseekHarness, AgentStatusAction(L.common.restart, onRestartServer))
+        ai.antigem.data.agent.dsh.DshState.OFFLINE -> entry(L.agents.agentStatusUi.theServerIsNotRunning, AgentStatusAction(L.common.start, onRestartServer))
+        ai.antigem.data.agent.dsh.DshState.ERROR -> entry(status?.error, AgentStatusAction(L.common.retry, onRetry))
+    }
+}
+
 fun claudePlanLabel(raw: String): String = when (raw.lowercase()) {
     "pro" -> L.agents.agentStatusUi.pro
     "max" -> L.agents.agentStatusUi.max
@@ -300,7 +344,7 @@ fun AgentMark(agent: AgentKind, modifier: Modifier = Modifier, size: Dp = 32.dp,
     val accent = agent.accent()
     Box(modifier.size(size)) {
         Box(
-            Modifier.size(size).clip(CircleShape).background(accent.copy(alpha = 0.15f)),
+            Modifier.size(size).clip(CircleShape).background(accent.copy(alpha = 0.15f)).clearAndSetSemantics { },
             contentAlignment = Alignment.Center
         ) {
             when (agent) {
@@ -308,6 +352,8 @@ fun AgentMark(agent: AgentKind, modifier: Modifier = Modifier, size: Dp = 32.dp,
                 AgentKind.CLAUDE -> Text("✻", color = accent, fontWeight = FontWeight.Bold, fontSize = (size.value * 0.5f).sp)
                 AgentKind.OPENCODE -> Text("</>", color = accent, fontWeight = FontWeight.Bold, fontSize = (size.value * 0.3f).sp, maxLines = 1)
                 AgentKind.CODEX -> Text(">_", color = accent, fontWeight = FontWeight.Bold, fontSize = (size.value * 0.36f).sp, maxLines = 1)
+                AgentKind.LOCAL -> Icon(androidx.compose.material.icons.Icons.Outlined.Memory, null, tint = accent, modifier = Modifier.size(size * 0.52f))
+                AgentKind.DSH -> Text("DS", color = accent, fontWeight = FontWeight.Bold, fontSize = (size.value * 0.34f).sp, maxLines = 1)
             }
         }
         if (statusColor != null) {
@@ -331,7 +377,7 @@ fun AgentStatusRow(entry: AgentStatusEntry, modifier: Modifier = Modifier, onAct
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         AgentMark(entry.agent, size = 34.dp, statusColor = entry.color)
         Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) { }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(entry.agent.label(), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
                 Spacer(Modifier.width(6.dp))
@@ -350,21 +396,30 @@ fun AgentStatusRow(entry: AgentStatusEntry, modifier: Modifier = Modifier, onAct
         }
         entry.action?.let { action ->
             Spacer(Modifier.width(8.dp))
-            AgentActionPill(action.label, entry.agent.accent()) {
-                action.onClick()
-                onActionDone()
-            }
+            AgentActionPill(
+                text = action.label,
+                color = entry.agent.accent(),
+                onClick = {
+                    action.onClick()
+                    onActionDone()
+                },
+                spokenLabel = "${entry.agent.label()}, ${action.label}"
+            )
         }
     }
 }
 
 @Composable
-fun AgentActionPill(text: String, color: Color, onClick: () -> Unit) {
+fun AgentActionPill(text: String, color: Color, onClick: () -> Unit, spokenLabel: String? = null) {
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
         color = color.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.35f))
+        border = BorderStroke(1.dp, color.copy(alpha = 0.35f)),
+        modifier = Modifier.semantics {
+            this.role = Role.Button
+            if (spokenLabel != null) contentDescription = spokenLabel
+        }
     ) {
         Text(
             text,
@@ -387,14 +442,25 @@ fun AgentStatusIndicator(
     modifier: Modifier = Modifier
 ) {
     var open by remember { mutableStateOf(false) }
+    val talkBackOn = rememberTalkBackOn()
     val agy = entries.find { it.agent == AgentKind.AGY }
     val claude = entries.find { it.agent == AgentKind.CLAUDE }
     val openCode = entries.find { it.agent == AgentKind.OPENCODE }
     val codex = entries.find { it.agent == AgentKind.CODEX }
+    val dsh = entries.find { it.agent == AgentKind.DSH }
     // one slice per enabled agent
-    val colors = listOfNotNull(agy, claude, openCode, codex).map { it.color }
+    val colors = listOfNotNull(agy, claude, openCode, codex, dsh).map { it.color }
     Box(
-        modifier = modifier.size(36.dp).clip(CircleShape).clickable { open = true },
+        modifier = modifier
+            .a11yMinTouchTarget(talkBackOn)
+            .size(36.dp)
+            .clip(CircleShape)
+            .semantics {
+                contentDescription = L.components.a11y.agentStatusValue(
+                    entries.joinToString { "${it.agent.label()}: ${it.label}" }
+                )
+            }
+            .clickable(role = Role.Button) { open = true },
         contentAlignment = Alignment.Center
     ) {
         AgentStatusDot(
@@ -433,7 +499,9 @@ fun AgentStatusMenu(
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.sp,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp)
+            modifier = Modifier
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp)
+                .semantics { heading() }
         )
         Column(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             entries.forEach { AgentStatusRow(it) { onDismiss() } }
@@ -445,7 +513,7 @@ fun AgentStatusMenu(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable {
+                .clickable(role = Role.Button) {
                     onDismiss()
                     onOpenServerLogs()
                 }
@@ -461,7 +529,7 @@ fun AgentStatusMenu(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable {
+                    .clickable(role = Role.Button) {
                         onDismiss()
                         onRestartServer()
                     }
@@ -496,7 +564,14 @@ fun AgentSetupPrompt(
     ) {
         AgentMark(agent, size = 60.dp, statusColor = statusColor)
         Spacer(Modifier.height(16.dp))
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+        Text(
+            title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            // read out when it changes (starting -> signed out -> ready)
+            modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite }
+        )
         Spacer(Modifier.height(8.dp))
         Text(
             message,

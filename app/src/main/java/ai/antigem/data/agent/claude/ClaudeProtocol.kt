@@ -142,7 +142,9 @@ data class ClaudeContentBlock(
 data class ClaudeBlockSource(
     val type: String,
     val media_type: String? = null,
-    val data: String? = null
+    val data: String? = null,
+    /** type "path": the bridge saved the picture as a file of the chat (`/history?media=refs`). */
+    val path: String? = null
 )
 
 // ---------------------------------------------------------------- incoming (claude → app)
@@ -168,7 +170,9 @@ data class ClaudeApiMessage(
     val model: String? = null,
     val role: String? = null,
     val content: List<ClaudeContentBlock> = emptyList(),
-    val usage: ClaudeUsage? = null
+    val usage: ClaudeUsage? = null,
+    /** Why the model stopped this message ("end_turn", "tool_use", "max_tokens"…). */
+    val stop_reason: String? = null
 )
 
 @Serializable
@@ -178,7 +182,10 @@ data class ClaudeAssistantEvent(
     val uuid: String? = null,
     val parentUuid: String? = null,
     val isSidechain: Boolean = false,
-    val timestamp: String? = null
+    val timestamp: String? = null,
+    /** The API request that made this message (history rows; the live stream names it [request_id]). */
+    val requestId: String? = null,
+    val request_id: String? = null
 )
 
 @Serializable
@@ -197,9 +204,18 @@ data class ClaudeUserEvent(
     val isSidechain: Boolean = false,
     val isCompactSummary: Boolean = false,
     val isSynthetic: Boolean = false,
+    /** History rows the CLI wrote for a tool (a loaded skill's instructions): the tool_use id they belong to. */
+    val sourceToolUseID: String? = null,
     val timestamp: String? = null,
     val tool_use_result: JsonElement? = null,
-    val toolUseResult: JsonElement? = null
+    val toolUseResult: JsonElement? = null,
+    /**
+     * History: how the tool call of this result row was allowed ({decision, source, reasonType…}). Any JSON: a shape
+     * other than an object is ignored instead of failing the whole row (and its tool result) to decode.
+     */
+    val permissionDecision: JsonElement? = null,
+    /** History: the permission mode a prompt row was sent in ("auto", "acceptEdits", "plan"…). */
+    val permissionMode: String? = null
 )
 
 @Serializable

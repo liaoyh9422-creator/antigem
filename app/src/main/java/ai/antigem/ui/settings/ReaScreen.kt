@@ -1,5 +1,6 @@
 package ai.antigem.ui.settings
 
+import ai.antigem.data.clipboard.SafeClipboard
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -24,10 +25,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,6 +42,7 @@ import ai.antigem.data.rea.ReaManager
 import ai.antigem.data.rea.ReaManager.Component
 import ai.antigem.theme.QuotaGreen
 import ai.antigem.ui.components.bouncyVerticalScroll
+import ai.antigem.ui.components.mergedIntoRow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
@@ -223,6 +228,13 @@ fun ReaScreen(
             },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text(L.common.cancel) } }
         )
+    }
+
+    // Installs and removals run in the setup terminal: it opens when one starts, "Show terminal" brings it back
+    val terminal by ReaManager.terminal.collectAsState()
+    val terminalShown by ReaManager.terminalShown.collectAsState()
+    terminal?.let { session ->
+        if (terminalShown) ReaTerminalDialog(session, state, onDismiss = { ReaManager.showTerminal(false) })
     }
 }
 
@@ -411,8 +423,24 @@ private fun BatchProgress(state: ReaManager.State) {
         LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
         Hint(state.progress ?: state.log.lastOrNull { !it.startsWith("$") } ?: L.common.starting)
     }
-    if (isInstallTask(state.logTask) && state.log.isNotEmpty()) LogBox(state.log)
+    if (isInstallTask(state.logTask)) TaskLog(state)
 }
+
+/** What a finished or running task printed: the setup terminal for installs and removals, else the log lines. */
+@Composable
+private fun TaskLog(state: ReaManager.State) {
+    val terminal by ReaManager.terminal.collectAsState()
+    if (terminal != null && (isInstallTask(state.logTask) || state.logTask in TERMINAL_TASKS)) {
+        OutlinedButton(onClick = { ReaManager.showTerminal(true) }) {
+            Icon(Icons.Outlined.Terminal, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(L.settings.rea.showTerminal)
+        }
+    } else if (state.log.isNotEmpty()) {
+        LogBox(state.log)
+    }
+}
+
+/** Tasks besides the installs that run in the setup terminal (ReaManager's inTerminal steps). */
+private val TERMINAL_TASKS = setOf("uninstall", "remove-container")
 
 /** Progress and the log of [task], shown in its own card while it runs and after it finishes. */
 @Composable
@@ -422,7 +450,7 @@ private fun ReaTaskOutput(state: ReaManager.State, task: String) {
         Hint(state.progress ?: state.log.lastOrNull { !it.startsWith("$") } ?: L.common.starting)
         OutlinedButton(onClick = ReaManager::stop) { Text(L.common.stop) }
     }
-    if (state.logTask == task && state.log.isNotEmpty()) LogBox(state.log)
+    if (state.logTask == task) TaskLog(state)
 }
 
 /** Where REA is connected (each agent's own MCP settings), what the two ways of offering its tools cost, and the plain command. */
@@ -488,7 +516,7 @@ private fun WebsitesCard(state: ReaManager.State, cardBg: Color, cardBorder: Bor
     val bridge by ai.antigem.data.rea.ReaWebBridge.state.collectAsState()
     InfoCard(
         L.settings.rea.websitesOptional, cardBg, cardBorder,
-        pill = if (bridge.running) L.common.listening to Amber else null
+        pill = if (bridge.reaOn) L.common.listening to Amber else null
     ) {
         Hint(L.settings.rea.letAgentsAnalyzeWebsitesOpenIn)
         SwitchRow(
@@ -502,20 +530,20 @@ private fun WebsitesCard(state: ReaManager.State, cardBg: Color, cardBorder: Bor
 
         SwitchRow(
             L.settings.rea.browserConnectionPortPort(bridge.port),
-            L.settings.rea.opensEndpointSoReaCanReach(bridge.endpoint),
-            bridge.running
+            L.settings.rea.opensEndpointSoReaCanReach,
+            bridge.reaOn
         ) { ReaManager.setBrowserConnection(context, it) }
         Surface(shape = RoundedCornerShape(10.dp), color = Amber.copy(alpha = 0.12f)) {
             Text(
-                L.settings.rea.whileThisIsOnAnyApp(bridge.port),
+                L.settings.rea.whileThisIsOnAnyApp,
                 fontSize = 12.sp, color = Amber, modifier = Modifier.padding(10.dp)
             )
         }
         bridge.error?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
-        if (bridge.running) {
-            CopyLine(bridge.endpoint, mono = true)
+        if (bridge.reaOn) {
+            bridge.reaEndpoint?.let { CopyLine(it, mono = true) }
             Mono(
-                L.settings.rea.connectionsReaConnectionValueOpen(bridge.connections, if (bridge.connections == 1) "" else "s", bridge.requests, (bridge.lastActivity?.let { L.settings.rea.lastValue(it) } ?: ""))
+                L.settings.rea.reaConnectionsOpen(bridge.connections, bridge.requests, (bridge.lastActivity?.let { L.settings.rea.lastValue(it) } ?: ""))
             )
         }
         Text(L.settings.rea.tryInChat, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -532,12 +560,13 @@ private fun SwitchRow(title: String, text: String, checked: Boolean, enabled: Bo
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().clickable(enabled = enabled) { onChange(!checked) }
+            .semantics { role = Role.Switch; toggleableState = ToggleableState(checked) }
     ) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
             Text(text, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
         }
-        Switch(checked = checked, enabled = enabled, onCheckedChange = onChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onChange, modifier = Modifier.mergedIntoRow())
     }
 }
 
@@ -807,8 +836,8 @@ internal fun ReaServerDialog(
                         if (tokens != null && tokens > 40_000) Text(L.settings.rea.thatIsALotAgentsGet, fontSize = 11.5.sp, color = Amber)
                     }
                 }
-                Row(verticalAlignment = Alignment.Top, modifier = Modifier.clickable { fullSchemas = !fullSchemas }) {
-                    Checkbox(checked = fullSchemas, onCheckedChange = { fullSchemas = it })
+                Row(verticalAlignment = Alignment.Top, modifier = Modifier.clickable { fullSchemas = !fullSchemas }.semantics { role = Role.Checkbox; toggleableState = ToggleableState(fullSchemas) }) {
+                    Checkbox(checked = fullSchemas, onCheckedChange = { fullSchemas = it }, modifier = Modifier.mergedIntoRow())
                     Column(Modifier.padding(top = 12.dp)) {
                         Text(L.settings.rea.fullOutputSchemas, fontSize = 13.sp)
                         Text(
@@ -922,12 +951,12 @@ private fun InfoCard(
 
 @Composable
 private fun CopyLine(text: String, mono: Boolean = false) {
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             if (mono) Mono(text) else Text(text, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f))
         }
-        IconButton(onClick = { clipboard.setText(AnnotatedString(text)) }) { Icon(Icons.Outlined.ContentCopy, L.common.copy, Modifier.size(18.dp)) }
+        IconButton(onClick = { SafeClipboard.copy(context, "Text", text) }) { Icon(Icons.Outlined.ContentCopy, L.common.copy, Modifier.size(18.dp)) }
     }
 }
 

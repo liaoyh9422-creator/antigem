@@ -1,8 +1,7 @@
 package ai.antigem.ui.components
 
+import ai.antigem.data.clipboard.SafeClipboard
 import android.annotation.SuppressLint
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -12,7 +11,6 @@ import android.webkit.WebView
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +28,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -100,10 +101,10 @@ fun StemBlockView(kind: StemKind, code: String, modifier: Modifier = Modifier) {
         }
     }
     val copy = {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(kind.label, code))
-        isCopied = true
-        Toast.makeText(context, L.components.stemBlocks.codeCopied, Toast.LENGTH_SHORT).show()
+        if (SafeClipboard.copy(context, kind.label, code)) {
+            isCopied = true
+            Toast.makeText(context, L.components.stemBlocks.codeCopied, Toast.LENGTH_SHORT).show()
+        }
     }
     // TikZ: the compiled SVG once known (fullscreen shows it without compiling again)
     var tikzSvg by remember(code) { mutableStateOf<String?>(null) }
@@ -132,7 +133,7 @@ fun StemBlockView(kind: StemKind, code: String, modifier: Modifier = Modifier) {
                     StemIconButton(Icons.Outlined.RestartAlt, L.common.restart) { restartKey++ }
                 }
                 StemIconButton(if (isCopied) Icons.Default.Check else Icons.Outlined.ContentCopy, L.common.copy, if (isCopied) QuotaGreen else null) { copy() }
-                StemIconButton(Icons.Outlined.OpenInFull, L.common.expand) { isFullscreen = true }
+                StemIconButton(Icons.Outlined.OpenInFull, L.components.codeBlock.fullscreen) { isFullscreen = true }
             }
             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
             if (selectedTab == 0) {
@@ -164,13 +165,15 @@ private fun StemTabs(selected: Int, onSelect: (Int) -> Unit) {
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .padding(2.dp)
+            .selectableGroup()
     ) {
         listOf(L.components.stemBlocks.diagram, L.common.code).forEachIndexed { i, label ->
             Box(
                 Modifier
                     .clip(RoundedCornerShape(14.dp))
                     .background(if (selected == i) ClaudeTerracotta else Color.Transparent)
-                    .clickable { onSelect(i) }
+                    // selectable: TalkBack says which tab is on (same tap and ripple as clickable)
+                    .selectable(selected = selected == i, role = Role.Tab) { onSelect(i) }
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(
@@ -254,6 +257,10 @@ private fun StemWebView(
                     settings.displayZoomControls = false
                 }
                 webViewClient = RenderBundle.webViewClient(allowNetwork = false)
+                // WebRTC does not go through the request interceptor or CSP: gone in every frame before any code runs
+                if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    androidx.webkit.WebViewCompat.addDocumentStartJavaScript(this, NO_WEBRTC, setOf("*"))
+                }
                 addJavascriptInterface(this.bridge, "AG")
                 if (interactive && !fill) {
                     // dragging a point / body moves it instead of scrolling the chat
@@ -438,8 +445,12 @@ internal object StemHtml {
 
     private fun shell(isDark: Boolean, head: String, body: String, script: String): String {
         val fg = if (isDark) "#ECECF1" else "#1A1A1A"
+        // connect-src: a block's code (run with new Function) can't fetch or open a WebSocket to anywhere but the
+        // render bundle itself; the bundle's interceptor already keeps every other load offline
         return """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>try{localStorage.clear();sessionStorage.clear()}catch(e){}${NO_WEBRTC}</script>
 <style>
 html,body{margin:0;padding:0;background:transparent;color:$fg;font:14px system-ui,-apple-system,sans-serif;overflow-x:hidden}
 #err{display:none;white-space:pre-wrap;color:#e5534b;font:12px/1.4 monospace;padding:8px 10px;margin:0}
@@ -598,8 +609,20 @@ new MutationObserver(function(){if(document.querySelector('#out img')){try{AG.er
 
     /** A compiled TikZ picture: only its SVG and the TeX fonts (no TeX engine). */
     fun tikzSvgPage(svg: String, isDark: Boolean): String =
-        shell(isDark, tikzStyle(isDark), """<div id="out">$svg</div>""", "")
+        shell(isDark, tikzStyle(isDark), """<div id="out">${safeSvg(svg)}</div>""", "")
             .replace("\$CODE", "\"\"").replace("\$FULL", "false")
+
+    /**
+     * The cached SVG is inlined into the page as markup: anything in it that could run (scripts, event handlers,
+     * javascript: links, foreignObject's HTML) is taken out first. A TikZ picture needs none of it.
+     */
+    private fun safeSvg(svg: String): String = svg
+        .replace(Regex("(?is)<script\\b.*?</script\\s*>"), "")
+        .replace(Regex("(?is)<script\\b[^>]*/?>"), "")
+        .replace(Regex("(?is)<foreignObject\\b.*?</foreignObject\\s*>"), "")
+        .replace(Regex("(?is)<foreignObject\\b[^>]*/?>"), "")
+        .replace(Regex("(?i)\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)"), "")
+        .replace(Regex("(?i)(href\\s*=\\s*[\"']?)\\s*javascript:"), "$1#")
 }
 
 // ---------------------------------------------------------------------------------------------- fullscreen
@@ -639,3 +662,6 @@ private fun StemFullscreenDialog(kind: StemKind, code: String, html: String?, on
         }
     }
 }
+
+/** Removes WebRTC from a render page (render blocks run code: a peer connection could send data out). */
+internal const val NO_WEBRTC = "(function(){var n=['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'];for(var i=0;i<n.length;i++){try{Object.defineProperty(window,n[i],{value:undefined,writable:false,configurable:false})}catch(e){}}})();"

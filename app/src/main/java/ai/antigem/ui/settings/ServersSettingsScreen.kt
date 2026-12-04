@@ -1,6 +1,9 @@
 package ai.antigem.ui.settings
 
+import ai.antigem.data.clipboard.SafeClipboard
 import ai.antigem.ui.components.bouncyVerticalScroll
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shuffle
@@ -53,6 +57,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -65,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -132,7 +138,7 @@ private suspend fun probeHub(url: String, edge: Pair<String, String>? = null): P
 
 /** Health + token check of the bridge, using the token typed in the field (even before it is saved). */
 private suspend fun probeBridge(base: String, token: String, edge: Pair<String, String>? = null): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-    val client = OkHttpClient.Builder()
+    val client = OkHttpClient.Builder().proxySelector(ai.antigem.data.remote.core.LocalDirectProxySelector)
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS)
         .build()
     try {
@@ -177,7 +183,9 @@ internal fun ServersSubScreen(
     /** Opens the Termux environment's installer. */
     onInstallTermux: () -> Unit = {},
     /** Opens the page of the Ubuntu chroot at this path. */
-    onManageChroot: (String) -> Unit = {}
+    onManageChroot: (String) -> Unit = {},
+    /** Whether the page has edits not saved yet: Settings asks before they are lost (Back, the back arrow, Done). */
+    onUnsavedChanged: (Boolean) -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -189,9 +197,15 @@ internal fun ServersSubScreen(
     var remote by remember { mutableStateOf(AuthPreferences.currentRemoteMode) }
     // only with remote: reach the server's bridge/hub through the SSH connection instead of a domain or open ports
     var tunnel by remember { mutableStateOf(AuthPreferences.currentRemoteMode && AuthPreferences.currentRemoteTunnel) }
+    // a direct http:// address on the network: (hub, bridge, host) waiting for the user's typed OK, and the host they OK'd
+    var clearTextAsk by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var clearHostAccepted by remember { mutableStateOf<String?>(AuthPreferences.hostOf(AuthPreferences.currentBridgeHttpUrl).takeIf {
+        AuthPreferences.currentRemoteMode && !AuthPreferences.currentRemoteTunnel && AuthPreferences.currentBridgeHttpUrl.startsWith("http://") }) }
     // on this phone: the Termux environment or the rooted Ubuntu chroot
-    var phoneChroot by remember { mutableStateOf(authPrefs.isChrootModeSync()) }
+    // only the chroot and x86_64 builds have the Ubuntu chroot (the normal one has no Linux bridge for it)
+    var phoneChroot by remember { mutableStateOf(BuildConfig.HAS_CHROOT && authPrefs.isChrootModeSync()) }
     var showFactoryReset by remember { mutableStateOf(false) }
+    var confirmNewPhoneKey by remember { mutableStateOf(false) }
     var hubText by remember { mutableStateOf(currentHubUrl.ifBlank { AuthPreferences.DEFAULT_HUB_URL }) }
     var bridgeText by remember { mutableStateOf(currentBridgeUrl.ifBlank { AuthPreferences.DEFAULT_BRIDGE_HTTP_URL }) }
 
@@ -253,7 +267,6 @@ internal fun ServersSubScreen(
     var saveFeedback by remember { mutableStateOf<String?>(null) }
     var saveIsError by remember { mutableStateOf(false) }
     var showRestartDialog by remember { mutableStateOf(false) }
-    var showUnsavedDialog by remember { mutableStateOf(false) }
     var showServerLog by remember { mutableStateOf(false) }
     var showProfileMenu by remember { mutableStateOf(false) }
     var showSaveProfile by remember { mutableStateOf(false) }
@@ -361,7 +374,10 @@ internal fun ServersSubScreen(
     }
     val hasUnsavedChanges = savedSnapshot != null && snapshot() != savedSnapshot
 
-    androidx.activity.compose.BackHandler(enabled = hasUnsavedChanges) { showUnsavedDialog = true }
+    // Settings shows the "Unsaved server settings" question when the user leaves; "Discard" leaves the page, so the
+    // edits (this page's state) are dropped and the next visit starts from the saved values
+    LaunchedEffect(hasUnsavedChanges) { onUnsavedChanged(hasUnsavedChanges) }
+    DisposableEffect(Unit) { onDispose { onUnsavedChanged(false) } }
 
     val keyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -375,60 +391,6 @@ internal fun ServersSubScreen(
                 Toast.makeText(context, L.settings.serversSettings.thatFileIsNotAPrivate, Toast.LENGTH_LONG).show()
             }
         }
-    }
-
-    if (showUnsavedDialog) {
-        AlertDialog(
-            onDismissRequest = { showUnsavedDialog = false },
-            icon = { Icon(Icons.Outlined.Info, null, tint = ClaudeTerracotta, modifier = Modifier.size(28.dp)) },
-            title = { Text(L.settings.serversSettings.unsavedServerSettings, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-            text = {
-                Text(
-                    L.settings.serversSettings.youHaveUnsavedChangesInThe,
-                    fontSize = 13.5.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showUnsavedDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = ClaudeTerracotta),
-                    shape = RoundedCornerShape(8.dp)
-                ) { Text(L.settings.serversSettings.keepEditing, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showUnsavedDialog = false
-                    remote = AuthPreferences.currentRemoteMode
-                    tunnel = AuthPreferences.currentRemoteMode && AuthPreferences.currentRemoteTunnel
-                    hubText = currentHubUrl
-                    bridgeText = currentBridgeUrl
-                    securityToken = initSecurityToken
-                    bridgeBinPath = custom(authPrefs.getAgyBridgeBinaryPathSync(), authPrefs.getDefaultBridgeBinaryPath())
-                    agyBinPath = custom(authPrefs.getAgyBinaryPathSync(), authPrefs.getDefaultAgyBinaryPath())
-                    claudeBinPath = custom(authPrefs.getClaudeBinaryPathSync(), authPrefs.getDefaultClaudeBinaryPath())
-                    openCodeBinPath = custom(authPrefs.getOpenCodeBinaryPathSync(), authPrefs.getDefaultOpenCodeBinaryPath())
-                    codexBinPath = custom(authPrefs.getCodexBinaryPathSync(), authPrefs.getDefaultCodexBinaryPath())
-                    sshKey = AuthPreferences.currentSshPrivateKey
-                    sshPassphrase = AuthPreferences.currentSshKeyPassphrase
-                    remoteBridgeBin = storedBridgeBin()
-                    remoteAgyBin = storedAgyBin()
-                    remoteClaudeBin = storedClaudeBin()
-                    remoteOpenCodeBin = storedOpenCodeBin()
-                    remoteCodexBin = storedCodexBin()
-                    remoteInstallDir = authPrefs.getRemoteInstallDirSync()
-                    listenBridge = initListenBridge; listenHub = initListenHub; listenBind = initListenBind
-                    edgeName = initEdgeName; edgeValue = initEdgeValue
-                    coroutineScope.launch {
-                        sshHost = authPrefs.termuxSshHost.first().takeIf { AuthPreferences.currentRemoteMode } ?: ""
-                        sshPort = (authPrefs.termuxSshPort.first().takeIf { AuthPreferences.currentRemoteMode } ?: 22).toString()
-                        sshUser = authPrefs.termuxSshUser.first().takeIf { AuthPreferences.currentRemoteMode } ?: ""
-                        sshPass = authPrefs.termuxSshPass.first().takeIf { AuthPreferences.currentRemoteMode } ?: ""
-                    }
-                }) { Text(L.settings.serversSettings.discardChanges, color = MaterialTheme.colorScheme.error) }
-            },
-            shape = RoundedCornerShape(16.dp),
-            containerColor = MaterialTheme.colorScheme.surface
-        )
     }
 
     if (showRestartDialog) {
@@ -542,8 +504,8 @@ internal fun ServersSubScreen(
                     OutlinedTextField(profileName, { profileName = it }, label = { Text(L.settings.serversSettings.profileName) }, singleLine = true, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth())
                     if (remote) {
                         Spacer(Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            androidx.compose.material3.Checkbox(checked = profileWithSecrets, onCheckedChange = { profileWithSecrets = it })
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(profileWithSecrets, { profileWithSecrets = it }, role = Role.Checkbox)) {
+                            androidx.compose.material3.Checkbox(checked = profileWithSecrets, onCheckedChange = { profileWithSecrets = it }, modifier = Modifier.mergedIntoRow())
                             Column {
                                 Text(L.settings.serversSettings.includeSshPasswordAndKey, fontSize = 13.sp)
                                 Text(L.settings.serversSettings.offByDefaultAnyoneUsingThis, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
@@ -615,6 +577,29 @@ internal fun ServersSubScreen(
         )
     }
 
+    if (confirmNewPhoneKey) {
+        AlertDialog(
+            onDismissRequest = { confirmNewPhoneKey = false },
+            title = { Text(L.settings.serversSettings.makeANewKey, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            text = { Text(L.settings.serversSettings.theAntigemMcpServersYouAdded, fontSize = 13.5.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmNewPhoneKey = false
+                        ai.antigem.data.remote.LocalServerAuth.rotate(context)
+                        // what the app hands the key to itself follows; the agents' MCP servers are left for the user to add again
+                        coroutineScope.launch(Dispatchers.IO) { runCatching { ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context) } }
+                        ai.antigem.ui.browser.BrowserExtensionManager.instance.restartHost()
+                        Toast.makeText(context, L.settings.serversSettings.newKeyMadeRemoveTheAntigem, Toast.LENGTH_LONG).show()
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                ) { Text(L.settings.serversSettings.makeNewKey, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { confirmNewPhoneKey = false }) { Text(L.common.cancel) } },
+            shape = RoundedCornerShape(16.dp), containerColor = MaterialTheme.colorScheme.surface
+        )
+    }
+
     if (showServerLog) ServerLogDialog(context) { showServerLog = false }
 
     val subtle = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
@@ -647,7 +632,8 @@ internal fun ServersSubScreen(
                 Spacer(Modifier.height(4.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ModeOption("AntiGem", !remote && !phoneChroot, Modifier.weight(1f)) { selectPhone(false) }
-                    ModeOption(L.common.ubuntuChroot, !remote && phoneChroot, Modifier.weight(1f)) { selectPhone(true) }
+                    // the normal build can't run the chroot: it isn't offered there
+                    if (BuildConfig.HAS_CHROOT) ModeOption(L.common.ubuntuChroot, !remote && phoneChroot, Modifier.weight(1f)) { selectPhone(true) }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(L.settings.serversSettings.yourServer, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = subtle)
@@ -847,8 +833,7 @@ internal fun ServersSubScreen(
                             onClick = {
                                 val nginxVar = "http_" + edgeName.trim().lowercase().replace('-', '_')
                                 val snippet = L.settings.serversSettings.mapNginxvarAntigemKeyOkDefault(nginxVar, edgeValue.trim())
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("nginx rule", snippet))
+                                ai.antigem.data.security.SecretClipboard.copy(context, "nginx rule", snippet)
                                 Toast.makeText(context, L.settings.serversSettings.nginxRuleCopied, Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp)
@@ -1161,7 +1146,7 @@ internal fun ServersSubScreen(
                         Text(
                             if (remote && tunnel) L.settings.serversSettings.theSecretThatProtectsTheBridge
                             else if (remote) "The secret that protects the bridge. The app starts the server with it. Use https:// on the internet: over plain http it is visible on the network."
-                            else L.settings.serversSettings.n12CharTokenFramingLocalhostRequests,
+                            else L.settings.serversSettings.protectsTheIdeBridgeAndThe,
                             fontSize = 11.5.sp, color = subtle
                         )
                     }
@@ -1196,8 +1181,7 @@ internal fun ServersSubScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Framed Security Header", framedHeader))
+                            ai.antigem.data.security.SecretClipboard.copy(context, "Framed Security Header", framedHeader)
                             Toast.makeText(context, L.settings.serversSettings.copiedFramedheaderToClipboard(framedHeader), Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp)
@@ -1208,10 +1192,97 @@ internal fun ServersSubScreen(
             }
         }
 
+        // ----- Phone tools key (LocalServerAuth): the other direction, agents -> this phone's MCP / REST server -----
+        Card(Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), CardDefaults.cardColors(containerColor = cardBg), border = cardBorder) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Key, null, tint = ClaudeTerracotta, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(L.settings.serversSettings.phoneToolsKey, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+                        Text(L.settings.serversSettings.protectsThisPhonesToolsAgentsSend, fontSize = 11.5.sp, color = subtle)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = { confirmNewPhoneKey = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp)) {
+                    Icon(Icons.Outlined.Shuffle, null, modifier = Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(L.settings.serversSettings.newKey, fontSize = 12.sp)
+                }
+            }
+        }
+
         saveFeedback?.let {
             Surface(Modifier.fillMaxWidth(), RoundedCornerShape(8.dp), color = (if (saveIsError) Color.Red else QuotaGreen).copy(alpha = 0.12f)) {
                 Text(it, fontSize = 12.sp, color = if (saveIsError) Color.Red else QuotaGreen, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(10.dp))
             }
+        }
+
+        fun saveAll(hub: String, bridge: String) {
+            hubText = hub
+            bridgeText = bridge
+            onSaveServerUrls(hub, bridge)
+            val tokenToSave = if (securityToken.length == AuthPreferences.TOKEN_LENGTH) securityToken else AuthPreferences.generateRandomToken()
+            securityToken = tokenToSave
+            coroutineScope.launch {
+                authPrefs.saveSecurityToken(tokenToSave)
+                val wasChroot = authPrefs.isChrootModeSync()
+                authPrefs.saveRemoteModeSync(remote)
+                authPrefs.saveRemoteTunnelSync(remote && tunnel)
+                if (!remote) {
+                    if (phoneChroot) ai.antigem.data.local.chroot.ChrootManager.activeInstall(context)?.let {
+                        ai.antigem.data.local.chroot.ChrootManager.activate(context, it)
+                    } else ai.antigem.data.local.chroot.ChrootManager.useTermux(context)
+                }
+                // the chroot's bridge outlives the app: stop it when the agents no longer run there
+                if (wasChroot && (remote || !phoneChroot)) ai.antigem.data.local.chroot.ChrootManager.stopBridge(context)
+                if (remote) {
+                    authPrefs.saveSshSettings(sshHost.trim(), sshPort.toIntOrNull() ?: 22, sshUser.trim(), sshPass)
+                    authPrefs.saveSshKeySync(sshKey, sshPassphrase)
+                    authPrefs.saveRemoteBinariesSync(remoteBridgeBin, remoteAgyBin, remoteClaudeBin, remoteOpenCodeBin, remoteCodexBin)
+                    authPrefs.saveRemoteInstallDirSync(remoteInstallDir)
+                    authPrefs.saveRemoteListenSync(listenBridge, listenHub, listenBind)
+                    authPrefs.saveEdgeHeaderSync(edgeName, edgeValue)
+                } else {
+                    authPrefs.saveAgyBridgeBinaryPath(bridgeBinPath.trim().ifBlank { authPrefs.getDefaultBridgeBinaryPath() })
+                    authPrefs.saveAgyBinaryPath(agyBinPath.trim().ifBlank { authPrefs.getDefaultAgyBinaryPath() })
+                    authPrefs.saveClaudeBinaryPath(claudeBinPath.trim().ifBlank { authPrefs.getDefaultClaudeBinaryPath() })
+                    authPrefs.saveOpenCodeBinaryPath(openCodeBinPath.trim().ifBlank { authPrefs.getDefaultOpenCodeBinaryPath() })
+                    authPrefs.saveCodexBinaryPath(codexBinPath.trim().ifBlank { authPrefs.getDefaultCodexBinaryPath() })
+                    authPrefs.saveChrootBinariesSync(chrootBridgeBin, chrootAgyBin, chrootClaudeBin, chrootOpenCodeBin, chrootCodexBin)
+                }
+            }
+            savedSnapshot = snapshot()
+            saveFeedback = L.settings.serversSettings.serverConnectionAndSecuritySettingsSaved
+            saveIsError = false
+            showRestartDialog = true
+        }
+
+        clearTextAsk?.let { (askHub, askBridge, host) ->
+            val tailscale = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.").containsMatchIn(host)
+            var typed by remember(host) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { clearTextAsk = null },
+                title = { ai.antigem.ui.components.FilterObscuredTouches(); Text(L.settings.serversSettings.sendTheBridgeSecretUnencrypted) },
+                text = {
+                    Column {
+                        Text(if (tailscale) L.settings.serversSettings.addressIsInTailscalesRangeThe(host) else L.settings.serversSettings.addressIsAPlainHttpAddress(host))
+                        if (!tailscale) {
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(value = typed, onValueChange = { typed = it }, singleLine = true)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = tailscale || typed.trim().equals("unencrypted", ignoreCase = true),
+                        onClick = {
+                            clearTextAsk = null
+                            clearHostAccepted = host
+                            saveAll(askHub, askBridge)
+                        }
+                    ) { Text(L.settings.serversSettings.keepPlainHttp) }
+                },
+                dismissButton = { TextButton(onClick = { clearTextAsk = null }) { Text(L.common.cancel) } }
+            )
         }
 
         Button(
@@ -1246,43 +1317,15 @@ internal fun ServersSubScreen(
                     saveIsError = true
                     return@Button
                 }
-                hubText = hub
-                bridgeText = bridge
-                onSaveServerUrls(hub, bridge)
-                val tokenToSave = if (securityToken.length == AuthPreferences.TOKEN_LENGTH) securityToken else AuthPreferences.generateRandomToken()
-                securityToken = tokenToSave
-                coroutineScope.launch {
-                    authPrefs.saveSecurityToken(tokenToSave)
-                    val wasChroot = authPrefs.isChrootModeSync()
-                    authPrefs.saveRemoteModeSync(remote)
-                    authPrefs.saveRemoteTunnelSync(remote && tunnel)
-                    if (!remote) {
-                        if (phoneChroot) ai.antigem.data.local.chroot.ChrootManager.activeInstall(context)?.let {
-                            ai.antigem.data.local.chroot.ChrootManager.activate(context, it)
-                        } else ai.antigem.data.local.chroot.ChrootManager.useTermux(context)
-                    }
-                    // the chroot's bridge outlives the app: stop it when the agents no longer run there
-                    if (wasChroot && (remote || !phoneChroot)) ai.antigem.data.local.chroot.ChrootManager.stopBridge(context)
-                    if (remote) {
-                        authPrefs.saveSshSettings(sshHost.trim(), sshPort.toIntOrNull() ?: 22, sshUser.trim(), sshPass)
-                        authPrefs.saveSshKeySync(sshKey, sshPassphrase)
-                        authPrefs.saveRemoteBinariesSync(remoteBridgeBin, remoteAgyBin, remoteClaudeBin, remoteOpenCodeBin, remoteCodexBin)
-                        authPrefs.saveRemoteInstallDirSync(remoteInstallDir)
-                        authPrefs.saveRemoteListenSync(listenBridge, listenHub, listenBind)
-                        authPrefs.saveEdgeHeaderSync(edgeName, edgeValue)
-                    } else {
-                        authPrefs.saveAgyBridgeBinaryPath(bridgeBinPath.trim().ifBlank { authPrefs.getDefaultBridgeBinaryPath() })
-                        authPrefs.saveAgyBinaryPath(agyBinPath.trim().ifBlank { authPrefs.getDefaultAgyBinaryPath() })
-                        authPrefs.saveClaudeBinaryPath(claudeBinPath.trim().ifBlank { authPrefs.getDefaultClaudeBinaryPath() })
-                        authPrefs.saveOpenCodeBinaryPath(openCodeBinPath.trim().ifBlank { authPrefs.getDefaultOpenCodeBinaryPath() })
-                        authPrefs.saveCodexBinaryPath(codexBinPath.trim().ifBlank { authPrefs.getDefaultCodexBinaryPath() })
-                        authPrefs.saveChrootBinariesSync(chrootBridgeBin, chrootAgyBin, chrootClaudeBin, chrootOpenCodeBin, chrootCodexBin)
-                    }
+                // a direct http:// address on the network sends the bridge's secret in clear text: the user confirms first
+                val clearHost = listOf(bridge, hub).firstOrNull { u ->
+                    u.startsWith("http://", ignoreCase = true) && !AuthPreferences.isLoopbackHost(AuthPreferences.hostOf(u))
+                }?.let { AuthPreferences.hostOf(it) }
+                if (remote && !tunnel && clearHost != null && clearHostAccepted != clearHost) {
+                    clearTextAsk = Triple(hub, bridge, clearHost)
+                    return@Button
                 }
-                savedSnapshot = snapshot()
-                saveFeedback = L.settings.serversSettings.serverConnectionAndSecuritySettingsSaved
-                saveIsError = false
-                showRestartDialog = true
+                saveAll(hub, bridge)
             },
             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp),
             colors = ButtonDefaults.buttonColors(containerColor = ClaudeTerracotta)
@@ -1378,9 +1421,7 @@ private fun PortForwardsCard(cardBg: Color, cardBorder: BorderStroke, subtle: Co
                         Text("server :${f.serverPort} → http://127.0.0.1:${f.localPort} · $state", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = subtle)
                     }
                     androidx.compose.material3.IconButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Forwarded address", "http://127.0.0.1:${f.localPort}"))
-                        Toast.makeText(context, "Copied http://127.0.0.1:${f.localPort}", Toast.LENGTH_SHORT).show()
+                        if (SafeClipboard.copy(context, "Forwarded address", "http://127.0.0.1:${f.localPort}")) Toast.makeText(context, "Copied http://127.0.0.1:${f.localPort}", Toast.LENGTH_SHORT).show()
                     }) { Icon(Icons.Outlined.ContentCopy, L.settings.serversSettings.copyAddress, modifier = Modifier.size(17.dp)) }
                     Switch(
                         checked = f.enabled,

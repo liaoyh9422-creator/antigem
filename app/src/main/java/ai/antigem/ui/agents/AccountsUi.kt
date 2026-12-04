@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SwitchAccount
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -155,9 +156,10 @@ fun AccountsButton(
     modifier: Modifier = Modifier,
     openCode: AgentStatusEntry? = null,
     codex: AgentStatusEntry? = null,
-    codexEmail: String? = null
+    codexEmail: String? = null,
+    dsh: AgentStatusEntry? = null
 ) {
-    val entries = listOfNotNull(agy, claude, openCode, codex)
+    val entries = listOfNotNull(agy, claude, openCode, codex, dsh)
     val needsSignIn = entries.any { it.isSignedOut }
     val single = entries.singleOrNull()
     Surface(
@@ -173,6 +175,7 @@ fun AccountsButton(
                 claude?.let { AccountAvatar(AgentKind.CLAUDE, it, claudeStatus?.auth?.email?.firstOrNull()) }
                 openCode?.let { AccountAvatar(AgentKind.OPENCODE, it, null) }
                 codex?.let { AccountAvatar(AgentKind.CODEX, it, codexEmail?.firstOrNull()) }
+                dsh?.let { AccountAvatar(AgentKind.DSH, it, null) }
             }
             Spacer(Modifier.width(7.dp))
             val text = when {
@@ -181,6 +184,7 @@ fun AccountsButton(
                 single?.agent == AgentKind.CLAUDE && single.isReady -> claudeStatus?.auth?.email?.substringBefore('@') ?: L.common.account
                 single?.agent == AgentKind.OPENCODE && single.isReady -> "OpenCode"
                 single?.agent == AgentKind.CODEX && single.isReady -> codexEmail?.substringBefore('@') ?: L.common.codex
+                single?.agent == AgentKind.DSH && single.isReady -> L.common.deepseekHarness
                 single != null -> single.label
                 else -> L.agents.accountsUi.accounts
             }
@@ -220,10 +224,16 @@ fun AccountsDialog(
     /** Plan, version, usage. */
     codexFacts: List<String> = emptyList(),
     onCodexSignOut: () -> Unit = {},
-    onCodexSettings: () -> Unit = {}
+    onCodexSettings: () -> Unit = {},
+    dsh: AgentStatusEntry? = null,
+    /** Version, default provider. */
+    dshFacts: List<String> = emptyList(),
+    onDshSettings: () -> Unit = {}
 ) {
     // the agent whose Sign out was tapped: asks first
     var confirmSignOut by remember { mutableStateOf<AgentKind?>(null) }
+    // Antigravity saved accounts (save / switch / add / delete) in a popup, without going through Settings
+    var showAgyAccounts by remember { mutableStateOf(false) }
     // `agy --version`, asked from the bridge (this phone's or the server's) each time the dialog opens
     val agyCli by ai.antigem.data.remote.BridgeInfo.agyCli.collectAsState()
     LaunchedEffect(Unit) { ai.antigem.data.remote.BridgeInfo.refreshAgyCli() }
@@ -278,6 +288,9 @@ fun AccountsDialog(
                             onAgySettings()
                             onDismiss()
                         }
+                        SectionButton(L.agents.agyAccountsUi.switch, Icons.Outlined.SwitchAccount) {
+                            showAgyAccounts = true
+                        }
                     }
                 }
 
@@ -320,6 +333,27 @@ fun AccountsDialog(
                 codex?.let { entry ->
                     if (agy != null || claude != null || openCode != null) Spacer(Modifier.height(12.dp))
                     CodexAccountSection(entry, codexEmail, codexFacts, { confirmSignOut = AgentKind.CODEX }, onCodexSettings, onDismiss)
+                }
+
+                dsh?.let { entry ->
+                    if (agy != null || claude != null || openCode != null || codex != null) Spacer(Modifier.height(12.dp))
+                    DshAccountSection(entry, dshFacts, onDshSettings, onDismiss)
+                }
+            }
+        }
+    }
+    if (showAgyAccounts && agy != null) {
+        Dialog(onDismissRequest = { showAgyAccounts = false }) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
+                    // same card as Settings > Antigravity > Account & CLI: save, switch, add, delete, with its prompts
+                    AgyAccountsCard(agy, agyAuth)
+                    TextButton(onClick = { showAgyAccounts = false }, modifier = Modifier.align(Alignment.End)) { Text(L.common.close) }
                 }
             }
         }
@@ -370,6 +404,28 @@ private fun CodexAccountSection(
                     it.onClick()
                     onDismiss()
                 }
+            }
+        }
+        SectionButton(L.common.settings, Icons.Outlined.Settings) {
+            onSettings()
+            onDismiss()
+        }
+    }
+}
+
+@Composable
+private fun DshAccountSection(entry: AgentStatusEntry, facts: List<String>, onSettings: () -> Unit, onDismiss: () -> Unit) {
+    AccountSection(
+        entry = entry,
+        avatar = { AccountAvatar(AgentKind.DSH, entry, null, size = 44.dp) },
+        title = AgentKind.DSH.label(),
+        subtitle = null,
+        facts = facts
+    ) {
+        if (!entry.isReady) entry.action?.let {
+            SectionButton(it.label, primary = AgentKind.DSH.accent()) {
+                it.onClick()
+                onDismiss()
             }
         }
         SectionButton(L.common.settings, Icons.Outlined.Settings) {
